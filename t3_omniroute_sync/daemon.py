@@ -105,7 +105,7 @@ def cmd_daemon(args: argparse.Namespace) -> int:
     dcfg = current["cfg"]["daemon"]  # port/bind need a restart; intervals and rules are re-read
     bind, port = args.bind or dcfg["bind"], args.port or int(dcfg["port"])
     token, created = load_or_create_token(args.token_file)
-    cache = SimpleNamespace(data=None, at=0.0, error="")
+    cache = SimpleNamespace(data=None, raw={}, at=0.0, error="", hub_seen=-1e9)
     server = ThreadingHTTPServer((bind, port), make_quota_handler(cache, token))
     endpoint = f"http://{bind}:{server.server_address[1]}/quota"
     log.info("quota endpoint: %s (token file %s)", endpoint, args.token_file)

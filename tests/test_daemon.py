@@ -220,19 +220,19 @@ class ProviderLimits(unittest.TestCase):
             },
         }
         out = quota.map_quota(data)
-        self.assertEqual([a["id"] for a in out["accounts"]], ["c1", "c2"])
-        ag, cl = out["accounts"]
+        self.assertEqual([a["id"] for a in out["accounts"]], ["c2", "c1"])  # sorted by provider: Anthropic < Antigravity
+        cl, ag = out["accounts"]
         self.assertEqual(ag["label"], "Antigravity · a@x")
         self.assertEqual(ag["windows"], [{"id": "claude_gpt-weekly", "kind": "weekly", "label": "Claude & GPT Models · Weekly",
                                           "usedPercent": 86.1, "resetsAt": "2026-12-03T04:00:00Z"}])  # unlimited session skipped
         self.assertEqual([(w["kind"], w["label"], w["usedPercent"]) for w in cl["windows"]],
-                         [("session", "Session (5h)", 22.0), ("weekly", "Weekly (7d)", 53.0), ("other", "Requests", 25.0)])
+                         [("session", "Session (5h)", 22.0), ("weekly", "Weekly (7d)", 53.0), ("other", "Requests", 25.0)])  # session, weekly, then rest
         self.assertNotIn("resetsAt", cl["windows"][1])
 
 
 class QuotaEndpoint(unittest.TestCase):
     def setUp(self):
-        self.cache = SimpleNamespace(data={"version": 1, "accounts": []}, at=time.monotonic(), error=None)
+        self.cache = SimpleNamespace(data={"version": 1, "accounts": []}, raw={}, hub_seen=-1e9, at=time.monotonic(), error=None)
         self.srv, self.url = serve(quota.make_quota_handler(self.cache, "tok", stale_after=60))
         self.addCleanup(self.srv.shutdown)
 
@@ -249,6 +249,31 @@ class QuotaEndpoint(unittest.TestCase):
         self.assertEqual(self.get("Bearer nope")[0], 401)
         self.assertEqual(self.get("Bearer tok"), (200, {"version": 1, "accounts": []}))
         self.assertEqual(self.get("Bearer tok", "/other")[0], 404)
+
+    def test_hub_emulation(self):
+        raw = {"providers": [{"name": "me@x", "provider": "claude", "connectionId": "c1"},
+                             {"name": "gpt@x", "provider": "codex", "connectionId": "c2"},
+                             {"name": "ag@x", "provider": "agy", "connectionId": "c3"}],
+               "limits": {"c1": {"quotas": {"session (5h)": {"remainingPercentage": 78, "resetAt": "2026-11-27T15:30:00Z"},
+                                            "weekly (7d)": {"remainingPercentage": 47}}},
+                          "c2": {"quotas": {"session": {"remainingPercentage": 100, "resetAt": "2026-11-27T15:30:00Z"}}},
+                          "c3": {"quotas": {"weekly": {"remainingPercentage": 10}}}}}
+        self.cache.raw, self.cache.data = raw, quota.map_quota(raw)
+        self.assertEqual(len(self.get("Bearer tok")[1]["accounts"]), 3)
+        files = self.get("Bearer tok", "/v0/management/auth-files")[1]["files"]
+        self.assertEqual([(f["id"], f["provider"], f["email"]) for f in files], [("c1", "claude", "me@x"), ("c2", "codex", "gpt@x")])
+        self.assertEqual([a["id"] for a in self.get("Bearer tok")[1]["accounts"]], ["c3"])  # hub now shows the others
+
+        def call(idx, url):
+            req = urllib.request.Request(self.url + "/v0/management/api-call", method="POST", headers={"Authorization": "Bearer tok"},
+                                         data=json.dumps({"auth_index": idx, "method": "GET", "url": url}).encode())
+            return json.loads(urllib.request.urlopen(req).read())
+        r = call("c1", quota.CLAUDE_USAGE_URL)
+        self.assertEqual(json.loads(r["body"])["five_hour"], {"utilization": 22.0, "resets_at": "2026-11-27T15:30:00Z"})
+        self.assertEqual(json.loads(r["body"])["seven_day"]["utilization"], 53.0)
+        r = json.loads(call("c2", quota.CODEX_USAGE_URL)["body"])["rate_limit"]
+        self.assertEqual((r["primary_window"]["used_percent"], r["primary_window"]["limit_window_seconds"], r["secondary_window"]), (0.0, 18000, None))
+        self.assertEqual(call("c2", "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits")["status_code"], 404)
 
     def test_stale_is_503(self):
         self.cache.at = time.monotonic() - 61

@@ -153,6 +153,8 @@ python3 sync.py daemon                    # run in the foreground
 ```
 On first start it creates a random bearer token in `~/.config/t3-omniroute-sync/quota-token` (mode `600`) and prints the URL and token. Add them **once** in T3 Code: *Settings → Providers → Usage providers → Add HTTP source*. The daemon can't do this for you.
 
+**Bar cards for Claude and Codex.** T3 draws plain text rows for HTTP sources but its native bar cards (with icons) for CLIProxy hubs. The daemon also emulates the few CLIProxy management calls T3 makes, so add the same token a second time as *Add CLIProxy source* with URL `http://127.0.0.1:20130/` (no `/quota`). Claude and Codex accounts then show as bars; once T3 polls it, the HTTP list leaves those two out and keeps the rest (Antigravity, API-key providers), which T3 has no driver for.
+
 **Run as a service.** `install-service --start` writes the service for your OS and (re)starts it; without `--start` it only writes it and prints the start command:
 
 ```sh

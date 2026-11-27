@@ -19,6 +19,9 @@ from .naming import provider_label
 WINDOW_KINDS = (("session", "session"), ("5h", "session"), ("week", "weekly"), ("7d", "weekly"), ("month", "monthly"))
 
 
+KIND_ORDER = {"session": 0, "weekly": 1, "monthly": 2}
+
+
 def _kind(*hints: Any) -> str:
     text = " ".join(str(h).lower() for h in hints if h)
     return next((kind for word, kind in WINDOW_KINDS if word in text), "other")
@@ -62,7 +65,7 @@ def limit_windows(cache: Dict[str, Any]) -> List[Dict[str, Any]]:
     return [w for w in out if w]
 
 
-def map_quota(data: Dict[str, Any]) -> Dict[str, Any]:
+def map_quota(data: Dict[str, Any], skip: frozenset = frozenset()) -> Dict[str, Any]:
     """OmniRoute quota -> T3 Code HTTP quota source (version 1). One account per live connection
     (from /api/usage/quota); its windows from /api/usage/provider-limits. Cached limits of
     connections that no longer exist are dropped. Unknown (null) numbers are skipped, never shown as 0%."""
@@ -72,6 +75,8 @@ def map_quota(data: Dict[str, Any]) -> Dict[str, Any]:
         if not isinstance(p, dict):
             continue
         cid = str(p.get("connectionId") or "")
+        if p.get("provider") in skip:
+            continue
         windows = limit_windows(limits[cid]) if isinstance(limits.get(cid), dict) else []
         if not windows and isinstance(p.get("percentRemaining"), (int, float)):
             windows = [_window("quota", "Quota", {"remainingPercentage": p["percentRemaining"], "resetAt": p.get("resetAt")}, "other")]
@@ -80,9 +85,49 @@ def map_quota(data: Dict[str, Any]) -> Dict[str, Any]:
         provider = str(p.get("provider") or "unknown")
         name = str(p.get("name") or provider)
         label = provider_label(provider)
-        accounts.append({"id": cid or provider, "label": label if name in (provider, label) else f"{label} · {name}",
+        accounts.append({"_sort": (label.lower(), name.lower()), "id": cid or provider, "label": label if name in (provider, label) else f"{label} · {name}",
                          "providerInstanceId": INSTANCE_ID, "windows": windows})
+    accounts.sort(key=lambda a: a["_sort"])  # grouped by provider, then account name
+    for a in accounts:
+        del a["_sort"]
+        a["windows"].sort(key=lambda w: KIND_ORDER.get(w["kind"], 9))  # stable: keeps OmniRoute order within a kind
     return {"version": 1, "accounts": accounts}
+
+
+HUB = "/v0/management"
+CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
+HUB_PROVIDERS = {"claude", "codex"}  # drivers T3 draws as bar cards when the source is a CLIProxy hub
+HUB_SEEN_FOR = 600.0  # seconds a hub fetch hides these providers from the plain /quota list
+CODEX_SECONDS = {"session": 5 * 3600, "weekly": 7 * 86400}
+
+
+def _epoch(iso: Optional[str]) -> Optional[int]:
+    try:
+        return int(datetime.datetime.fromisoformat(str(iso).replace("Z", "+00:00")).timestamp())
+    except ValueError:
+        return None
+
+
+def hub_accounts(data: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Claude/Codex connections as CLIProxy auth files + the upstream usage JSON T3 reads for them,
+    by connection id. T3 then draws them with its native bar cards."""
+    limits, out = data.get("limits") or {}, {}
+    for p in data.get("providers", []):
+        provider, cid = (p.get("provider") if isinstance(p, dict) else None), str((p or {}).get("connectionId") or "")
+        if provider not in HUB_PROVIDERS or not isinstance(limits.get(cid), dict):
+            continue
+        by_kind = {w["kind"]: w for w in reversed(limit_windows(limits[cid]))}  # first window of a kind wins
+        if provider == "claude":
+            pick = lambda w: {"utilization": w["usedPercent"], "resets_at": w.get("resetsAt")} if w else None
+            usage = {"five_hour": pick(by_kind.get("session")), "seven_day": pick(by_kind.get("weekly"))}
+        else:
+            win = lambda k: ({"used_percent": by_kind[k]["usedPercent"], "reset_at": _epoch(by_kind[k].get("resetsAt")),
+                              "limit_window_seconds": CODEX_SECONDS[k]} if k in by_kind else None)
+            usage = {"plan_type": "plus", "rate_limit": {"primary_window": win("session"), "secondary_window": win("weekly")}}
+        out[cid] = {"file": {"id": cid, "auth_index": cid, "provider": provider, "email": str(p.get("name") or provider)},
+                    "usage": usage}
+    return out
 
 
 def load_or_create_token(path: str) -> Tuple[str, bool]:
@@ -107,14 +152,39 @@ def make_quota_handler(cache: SimpleNamespace, token: str, stale_after: float = 
 
     class QuotaHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # serves only the cache; OmniRoute is never called here (T3 times out at 10s)
-            if self.path.split("?", 1)[0].rstrip("/") != "/quota":
+            path = self.path.split("?", 1)[0].rstrip("/")
+            if path not in ("/quota", HUB + "/auth-files"):
                 return self._send(404, {"error": "not found"})
+            if not self._ready():
+                return
+            if path == "/quota":
+                hidden = HUB_PROVIDERS if time.monotonic() - cache.hub_seen < HUB_SEEN_FOR else frozenset()
+                return self._send(200, map_quota(cache.raw, hidden) if hidden else cache.data)
+            cache.hub_seen = time.monotonic()
+            self._send(200, {"files": [h["file"] for h in hub_accounts(cache.raw).values()]})
+
+        def do_POST(self) -> None:  # CLIProxy's api-call: T3 asks "GET <upstream usage url> as account X"
+            if self.path.split("?", 1)[0].rstrip("/") != HUB + "/api-call":
+                return self._send(404, {"error": "not found"})
+            if not self._ready():
+                return
+            try:
+                req = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                url = str(req.get("url", ""))
+            except (ValueError, AttributeError):
+                return self._send(400, {"error": "bad request"})
+            hub = hub_accounts(cache.raw).get(str(req.get("auth_index")))
+            ours = hub and url == (CLAUDE_USAGE_URL if hub["file"]["provider"] == "claude" else CODEX_USAGE_URL)
+            self._send(200, {"status_code": 200 if ours else 404, "body": json.dumps(hub["usage"]) if ours else ""})
+
+        def _ready(self) -> bool:
             if not hmac.compare_digest(self.headers.get("Authorization", "").encode("utf-8", "replace"), expected):
-                return self._send(401, {"error": "unauthorized"})
-            data, at = cache.data, cache.at
-            if data is None or time.monotonic() - at > stale_after:
-                return self._send(503, {"error": "quota data unavailable or stale"})
-            self._send(200, data)
+                self._send(401, {"error": "unauthorized"})
+            elif cache.data is None or time.monotonic() - cache.at > stale_after:
+                self._send(503, {"error": "quota data unavailable or stale"})
+            else:
+                return True
+            return False
 
         def _send(self, code: int, body: Dict[str, Any]) -> None:
             raw = json.dumps(body).encode()
@@ -133,7 +203,8 @@ def make_quota_handler(cache: SimpleNamespace, token: str, stale_after: float = 
 def refresh_quota(cache: SimpleNamespace, url: str, key: str) -> None:
     """Refresh the cache; on failure keep the last good data. Logs only when the state changes."""
     try:
-        cache.data, cache.at, err = map_quota(fetch_quota(url, key)), time.monotonic(), None
+        raw = fetch_quota(url, key)
+        cache.raw, cache.data, cache.at, err = raw, map_quota(raw), time.monotonic(), None
     except OmniRouteError as e:
         err = str(e)
     if err != cache.error:

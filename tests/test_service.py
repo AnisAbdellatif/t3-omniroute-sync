@@ -51,7 +51,7 @@ class ServicePlan(unittest.TestCase):
 
 class Probe(unittest.TestCase):
     def test_probe_endpoint(self):
-        cache = SimpleNamespace(data={"version": 1, "accounts": [{"id": "a", "label": "A", "windows": [{}, {}]}]}, at=time.monotonic(), error=None)
+        cache = SimpleNamespace(data={"version": 1, "accounts": [{"id": "a", "label": "A", "windows": [{}, {}]}]}, raw={}, hub_seen=-1e9, at=time.monotonic(), error=None)
         srv, url = serve(quota.make_quota_handler(cache, "tok"))
         self.addCleanup(srv.shutdown)
         cfg = {"daemon": {"bind": "127.0.0.1", "port": srv.server_address[1]}}
