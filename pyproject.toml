@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "t3-omniroute-sync"
-version = "0.4.0"
+dynamic = ["version"]
 description = "Sync OmniRoute models into T3 Code as a custom Claude provider"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -18,7 +18,10 @@ classifiers = [
 ]
 
 [tool.setuptools]
-py-modules = ["sync"]
+packages = ["t3_omniroute_sync"]
+
+[tool.setuptools.dynamic]
+version = { attr = "t3_omniroute_sync.__version__" }
 
 [project.scripts]
-t3-omniroute-sync = "sync:main"
+t3-omniroute-sync = "t3_omniroute_sync.cli:main"

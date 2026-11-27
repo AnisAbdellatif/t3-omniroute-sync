@@ -20,9 +20,11 @@ Open T3 Code at least once beforehand so its settings file exists. After the wiz
 You can also install it as a command:
 
 ```bash
-uv tool install .      # or: pipx install .
+uv tool install git+https://github.com/AnisAbdellatif/t3-omniroute-sync.git   # or, from a clone: uv tool install .
 t3-omniroute-sync
 ```
+
+Update later with `uv tool upgrade t3-omniroute-sync` (from a clone: `git pull && uv tool install --reinstall .`). If you'll change the code, `uv tool install --editable .` makes the command run straight from the clone. After an update, restart the daemon service if you run one.
 
 ## What the wizard asks
 
@@ -185,6 +187,20 @@ Quota windows are labelled *Quota* with kind `other`: OmniRoute's `/api/usage/qu
 ```bash
 python3 -m unittest discover -s tests
 ```
+
+The code is the `t3_omniroute_sync` package (`python3 -m t3_omniroute_sync` also works; `sync.py` is a shim for running from a clone):
+
+| Module | What |
+| --- | --- |
+| `cli` | argument parsing, entry point |
+| `wizard` | first-run wizard, `--status`, `--link-only` |
+| `config` | the daemon config file and model rules |
+| `daemon` | `daemon`, `install-service` |
+| `quota` | quota mapping, cache and local endpoint |
+| `tui` | `config` editor |
+| `omniroute`, `naming`, `files`, `ui`, `common` | OmniRoute API, model names, T3/Claude files, terminal helpers, constants |
+
+The version lives only in `t3_omniroute_sync/__init__.py`.
 
 ## License
 
