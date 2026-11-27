@@ -203,7 +203,7 @@ def make_quota_handler(cache: SimpleNamespace, token: str, stale_after: float = 
 def refresh_quota(cache: SimpleNamespace, url: str, key: str) -> None:
     """Refresh the cache; on failure keep the last good data. Logs only when the state changes."""
     try:
-        raw = fetch_quota(url, key)
+        raw = fetch_quota(url, key, refresh=cache.refresh)
         cache.raw, cache.data, cache.at, err = raw, map_quota(raw), time.monotonic(), None
     except OmniRouteError as e:
         err = str(e)

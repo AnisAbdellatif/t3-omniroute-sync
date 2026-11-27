@@ -138,3 +138,35 @@ class GatewayDiscovery(unittest.TestCase):
                                {"name": "KEEP", "value": "x"}]}
         names = [e["name"] for e in files.build_instance(old, "http://h:1", "~/c", [])["environment"]]
         self.assertEqual(names, ["KEEP", "ANTHROPIC_BASE_URL"])
+
+
+class FetchQuotaRefreshTests(unittest.TestCase):
+    def run_fetch(self, last_auto, at):
+        import time
+        from types import SimpleNamespace
+        from unittest import mock
+        from t3_omniroute_sync import omniroute
+        calls = []
+
+        def fake(base, key, path, timeout, method="GET"):
+            calls.append(method + path)
+            if path.endswith("quota"):
+                return {"providers": []}
+            return {"caches": {"x" if method == "POST" else "y": {}}, "lastAutoSyncAt": last_auto}
+
+        state = SimpleNamespace(at=at)
+        with mock.patch.object(omniroute, "_get_usage", fake):
+            out = omniroute.fetch_quota("http://h", "k", refresh=state)
+        return calls, out["limits"]
+
+    def test_stale_posts_and_uses_fresh_caches(self):
+        calls, limits = self.run_fetch("2000-01-01T00:00:00Z", -1e9)
+        self.assertEqual(calls[-1], "POST/api/usage/provider-limits")
+        self.assertIn("x", limits)
+
+    def test_recent_auto_sync_only_reads(self):
+        import datetime
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        calls, limits = self.run_fetch(now, -1e9)
+        self.assertNotIn("POST/api/usage/provider-limits", calls)
+        self.assertIn("y", limits)

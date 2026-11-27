@@ -1,13 +1,19 @@
 """Talking to OmniRoute: model catalog and quota."""
 from __future__ import annotations
 
+import datetime
 import json
+import logging
 import re
+import time
 import urllib.request
-from typing import Any, Dict, List
+from types import SimpleNamespace
+from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 from .common import DEFAULT_PORT, OmniRouteError
+
+log = logging.getLogger(__name__)
 
 
 def normalize_url(raw: str) -> str:
@@ -78,8 +84,9 @@ def fetch_custom_models(base_url: str, api_key: str, timeout: float = 15.0) -> L
         return []
 
 
-def _get_usage(base_url: str, api_key: str, path: str, timeout: float) -> Any:
-    req = urllib.request.Request(base_url + path, headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"})
+def _get_usage(base_url: str, api_key: str, path: str, timeout: float, method: str = "GET") -> Any:
+    req = urllib.request.Request(base_url + path, method=method, data=b"" if method == "POST" else None,
+                                 headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8", "replace"))
@@ -94,14 +101,35 @@ def _get_usage(base_url: str, api_key: str, path: str, timeout: float) -> Any:
         raise OmniRouteError(f"{path} didn't return JSON.")
 
 
-def fetch_quota(base_url: str, api_key: str, timeout: float = 15.0) -> Dict[str, Any]:
+REFRESH_EVERY = 300.0  # seconds; a live refresh queries every upstream provider
+
+
+def _age(iso: Any) -> float:
+    """Seconds since an ISO timestamp; inf if missing or unparsable."""
+    try:
+        return time.time() - datetime.datetime.fromisoformat(str(iso).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return float("inf")
+
+
+def fetch_quota(base_url: str, api_key: str, timeout: float = 15.0, refresh: Optional[SimpleNamespace] = None) -> Dict[str, Any]:
     """{"providers": /api/usage/quota connections, "limits": /api/usage/provider-limits caches by connection id}.
-    The connection list is required; the per-window limits are optional (older OmniRoute: {})."""
+    The connection list is required; the per-window limits are optional (older OmniRoute: {}).
+    GET provider-limits only reads OmniRoute's cache. With `refresh` (state holder with .at), a POST first asks
+    OmniRoute to re-poll its providers when neither its own scheduler nor we did within REFRESH_EVERY."""
     data = _get_usage(base_url, api_key, "/api/usage/quota", timeout)
     if not isinstance(data, dict) or not isinstance(data.get("providers"), list):
         raise OmniRouteError("Unexpected response from /api/usage/quota.")
+    path = "/api/usage/provider-limits"
     try:
-        caches = _get_usage(base_url, api_key, "/api/usage/provider-limits", timeout).get("caches")
+        lim = _get_usage(base_url, api_key, path, timeout)
+        if refresh is not None and min(_age(lim.get("lastAutoSyncAt")), time.monotonic() - refresh.at) > REFRESH_EVERY:
+            refresh.at = time.monotonic()  # also on failure: no retry storm
+            try:
+                lim = _get_usage(base_url, api_key, path, 120.0, "POST")
+            except OmniRouteError as e:
+                log.warning("quota: OmniRoute refresh failed (%s); using its cached limits", e)
+        caches = lim.get("caches")
     except (OmniRouteError, AttributeError):
         caches = None
     return {"providers": data["providers"], "limits": caches if isinstance(caches, dict) else {}}
