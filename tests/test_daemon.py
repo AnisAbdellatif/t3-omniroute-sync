@@ -199,6 +199,37 @@ class QuotaMapping(unittest.TestCase):
         self.assertNotIn("resetsAt", a3["windows"][0])
 
 
+class ProviderLimits(unittest.TestCase):
+    def test_real_shapes(self):
+        grp = lambda gid, used, unlimited=False: {"window": "x", "quotaGroupId": gid, "quotaAggregate": True,
+                                                  "remainingPercentage": 100 - used, "resetAt": "2026-12-03T04:00:00Z", "unlimited": unlimited}
+        data = {
+            "providers": [
+                {"name": "a@x", "provider": "agy", "connectionId": "c1", "percentRemaining": None},
+                {"name": "b@x", "provider": "claude", "connectionId": "c2", "percentRemaining": None},
+                {"name": "c@x", "provider": "codex", "connectionId": "c3", "percentRemaining": None},  # no limits cached
+            ],
+            "limits": {
+                "c1": {"quotaGroups": [{"id": "claude_gpt", "displayName": "Claude & GPT Models",
+                                        "windows": {"weekly": grp("claude_gpt", 86.1), "session": grp("claude_gpt", 0, unlimited=True)}}],
+                       "quotas": {"claude-opus-5-5-high": {"remainingPercentage": 100, "quotaGroupId": "claude_gpt"}}},
+                "c2": {"quotas": {"session (5h)": {"remainingPercentage": 78, "resetAt": "2026-11-27T15:30:00Z", "claudeQuota": {"kind": "session"}},
+                                  "weekly (7d)": {"remainingPercentage": 47, "resetAt": None, "claudeQuota": {"kind": "weekly_all"}},
+                                  "requests": {"used": 250, "total": 1000}}},
+                "gone": {"quotas": {"weekly": {"remainingPercentage": 1}}},  # deleted connection: dropped
+            },
+        }
+        out = quota.map_quota(data)
+        self.assertEqual([a["id"] for a in out["accounts"]], ["c1", "c2"])
+        ag, cl = out["accounts"]
+        self.assertEqual(ag["label"], "Antigravity · a@x")
+        self.assertEqual(ag["windows"], [{"id": "claude_gpt-weekly", "kind": "weekly", "label": "Claude & GPT Models · Weekly",
+                                          "usedPercent": 86.1, "resetsAt": "2026-12-03T04:00:00Z"}])  # unlimited session skipped
+        self.assertEqual([(w["kind"], w["label"], w["usedPercent"]) for w in cl["windows"]],
+                         [("session", "Session (5h)", 22.0), ("weekly", "Weekly (7d)", 53.0), ("other", "Requests", 25.0)])
+        self.assertNotIn("resetsAt", cl["windows"][1])
+
+
 class QuotaEndpoint(unittest.TestCase):
     def setUp(self):
         self.cache = SimpleNamespace(data={"version": 1, "accounts": []}, at=time.monotonic(), error=None)

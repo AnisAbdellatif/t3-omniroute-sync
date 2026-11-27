@@ -8,31 +8,79 @@ import secrets
 import time
 from http.server import BaseHTTPRequestHandler
 from types import SimpleNamespace
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .common import INSTANCE_ID, OmniRouteError, QUOTA_STALE_AFTER, log
 from .omniroute import fetch_quota
 from .naming import provider_label
 
 
+WINDOW_KINDS = (("session", "session"), ("5h", "session"), ("week", "weekly"), ("7d", "weekly"), ("month", "monthly"))
+
+
+def _kind(*hints: Any) -> str:
+    text = " ".join(str(h).lower() for h in hints if h)
+    return next((kind for word, kind in WINDOW_KINDS if word in text), "other")
+
+
+def _window(wid: str, label: str, q: Dict[str, Any], kind: str) -> Optional[Dict[str, Any]]:
+    """One OmniRoute limit -> a T3 window, or None if it's unlimited or carries no number."""
+    if not isinstance(q, dict) or q.get("unlimited"):
+        return None
+    if isinstance(q.get("remainingPercentage"), (int, float)):
+        used = 100.0 - float(q["remainingPercentage"])
+    elif isinstance(q.get("used"), (int, float)) and isinstance(q.get("total"), (int, float)) and q["total"] > 0:
+        used = 100.0 * q["used"] / q["total"]
+    else:
+        return None
+    w: Dict[str, Any] = {"id": wid, "kind": kind, "label": label, "usedPercent": round(max(0.0, min(100.0, used)), 2)}
+    if q.get("resetAt"):
+        w["resetsAt"] = str(q["resetAt"])
+    return w
+
+
+def limit_windows(cache: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Windows of one /api/usage/provider-limits entry. Grouped quotas (Antigravity: one window per
+    model group, not per model) come from quotaGroups; plain ones (Claude/Codex session + weekly,
+    request/token limits) from quotas."""
+    out: List[Optional[Dict[str, Any]]] = []
+    groups = cache.get("quotaGroups")
+    if isinstance(groups, list) and groups:
+        for g in groups:
+            if not isinstance(g, dict) or not isinstance(g.get("windows"), dict):
+                continue
+            gname = str(g.get("displayName") or g.get("id") or "Models")
+            for wname, q in g["windows"].items():
+                out.append(_window(f"{g.get('id')}-{wname}", f"{gname} · {str(wname).title()}", q, _kind(wname, q.get("window"))))
+    else:
+        for key, q in (cache.get("quotas") or {}).items():
+            if not isinstance(q, dict) or q.get("quotaGroupId"):
+                continue
+            label = str(q.get("displayName") or str(key)[:1].upper() + str(key)[1:].replace("_", " "))
+            out.append(_window(str(key), label, q, _kind(key, (q.get("claudeQuota") or {}).get("kind"))))
+    return [w for w in out if w]
+
+
 def map_quota(data: Dict[str, Any]) -> Dict[str, Any]:
-    """OmniRoute /api/usage/quota -> T3 Code HTTP quota source (version 1).
-    shortcut: /quota carries no window type, so every window is kind "other"; map
-    /api/usage/provider-limits instead if session/weekly windows are wanted."""
+    """OmniRoute quota -> T3 Code HTTP quota source (version 1). One account per live connection
+    (from /api/usage/quota); its windows from /api/usage/provider-limits. Cached limits of
+    connections that no longer exist are dropped. Unknown (null) numbers are skipped, never shown as 0%."""
+    limits = data.get("limits") or {}
     accounts = []
     for p in data.get("providers", []):
-        if not isinstance(p, dict) or not isinstance(p.get("percentRemaining"), (int, float)):
-            continue  # null = unknown, not "100% remaining"
+        if not isinstance(p, dict):
+            continue
+        cid = str(p.get("connectionId") or "")
+        windows = limit_windows(limits[cid]) if isinstance(limits.get(cid), dict) else []
+        if not windows and isinstance(p.get("percentRemaining"), (int, float)):
+            windows = [_window("quota", "Quota", {"remainingPercentage": p["percentRemaining"], "resetAt": p.get("resetAt")}, "other")]
+        if not windows:
+            continue
         provider = str(p.get("provider") or "unknown")
         name = str(p.get("name") or provider)
-        window: Dict[str, Any] = {"id": "quota", "kind": "other", "label": "Quota",
-                                  "usedPercent": max(0.0, min(100.0, 100.0 - float(p["percentRemaining"])))}
-        if p.get("resetAt"):
-            window["resetsAt"] = str(p["resetAt"])
         label = provider_label(provider)
-        accounts.append({"id": str(p.get("connectionId") or provider),
-                         "label": label if name in (provider, label) else f"{label} · {name}",
-                         "providerInstanceId": INSTANCE_ID, "windows": [window]})
+        accounts.append({"id": cid or provider, "label": label if name in (provider, label) else f"{label} · {name}",
+                         "providerInstanceId": INSTANCE_ID, "windows": windows})
     return {"version": 1, "accounts": accounts}
 
 

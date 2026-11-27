@@ -99,7 +99,7 @@ OMNIROUTE_API_KEY=sk-… python3 sync.py -y --url 192.168.1.20 \
 `daemon` runs in the background and does two things:
 
 1. **Keeps the model list fresh.** Every `daemon.intervalModels` seconds (default 600) it re-reads `/v1/models` and rewrites `customModels` in T3's settings **only if the result differs** (backup only when it writes). If OmniRoute is unreachable or errors, the current list is kept: it never writes an empty or partial list. T3 picks up the change without a restart (it watches `settings.json`).
-2. **Shows OmniRoute quota in T3 Code** (Usage → Limits, thread details). It serves `GET http://127.0.0.1:20130/quota` in T3's HTTP quota source format, from a cache refreshed every `daemon.intervalQuota` seconds (default 60) from OmniRoute's `/api/usage/quota`. One account per OmniRoute connection; connections with unknown quota are left out. Data older than 10 minutes gets HTTP 503.
+2. **Shows OmniRoute quota in T3 Code** (Usage → Limits, thread details). It serves `GET http://127.0.0.1:20130/quota` in T3's HTTP quota source format, from a cache refreshed every `daemon.intervalQuota` seconds (default 60) from OmniRoute's `/api/usage/quota` (connections) and `/api/usage/provider-limits` (their windows). One account per OmniRoute connection, with its real windows: session/weekly for Claude and Codex, one session/weekly pair per model group for Antigravity ("Claude & GPT Models", "Gemini Models"), request/token limits for API-key connections. Unlimited or unknown windows are left out, as are cached limits of deleted connections. Data older than 10 minutes gets HTTP 503.
 
 **Config file.** The daemon reads `~/.config/t3-omniroute-sync/daemon.json` (mode `600`) at **every cycle**, so edits apply without a restart (send `SIGHUP` to apply them now). It never writes the file: the wizard creates it, and flags given to `daemon` apply to that run only. If the file is broken (say, half-saved), the daemon logs why and keeps the last good config. Port and bind address need a restart.
 
@@ -173,7 +173,7 @@ Flags for `daemon` (this run only; they override the config):
 | `--token-file PATH` | Bearer token file (default `~/.config/t3-omniroute-sync/quota-token`) |
 | `--once` | Sync models once, print the quota JSON, exit (add `--dry-run` to write nothing) |
 
-Quota windows are labelled *Quota* with kind `other`: OmniRoute's `/api/usage/quota` reports a per-connection rate-limit signal, not session/weekly windows.
+Older OmniRoute versions without `/api/usage/provider-limits` get one *Quota* window per connection (kind `other`).
 
 ## Troubleshooting
 

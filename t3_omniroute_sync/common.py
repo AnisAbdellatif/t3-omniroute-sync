@@ -20,11 +20,11 @@ DISPLAY_NAME = "Omniroute"
 EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"]
 EFFORT_LABELS = {"low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra High", "max": "Max"}
 PROVIDER_LABELS = {
-    "antigravity": "Antigravity", "claude": "Anthropic", "openai": "OpenAI", "gemini": "Gemini",
+    "antigravity": "Antigravity", "agy": "Antigravity", "claude": "Anthropic", "openai": "OpenAI", "gemini": "Gemini",
     "github": "GitHub", "codex": "Codex", "openrouter": "OpenRouter", "deepseek": "DeepSeek",
 }
 PROVIDER_SHORT = {
-    "antigravity": "AG", "claude": "A", "openai": "OAI", "gemini": "G",
+    "antigravity": "AG", "agy": "AG", "claude": "A", "openai": "OAI", "gemini": "G",
     "github": "GH", "codex": "CX", "openrouter": "OR", "deepseek": "DS",
 }
 TAG_STYLES = ["prefix", "short-prefix", "suffix", "short-suffix", "none"]

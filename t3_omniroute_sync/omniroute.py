@@ -78,21 +78,30 @@ def fetch_custom_models(base_url: str, api_key: str, timeout: float = 15.0) -> L
         return []
 
 
-def fetch_quota(base_url: str, api_key: str, timeout: float = 15.0) -> Dict[str, Any]:
-    req = urllib.request.Request(base_url + "/api/usage/quota",
-                                 headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"})
+def _get_usage(base_url: str, api_key: str, path: str, timeout: float) -> Any:
+    req = urllib.request.Request(base_url + path, headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8", "replace"))
+            return json.loads(resp.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
-            raise OmniRouteError(f"OmniRoute refused /api/usage/quota (HTTP {e.code}): the key needs manage scope. "
-                                 "Export a manage-scope key as OMNIROUTE_API_KEY and restart the daemon.")
-        raise OmniRouteError(f"OmniRoute answered /api/usage/quota with HTTP {e.code}.")
+            raise OmniRouteError(f"OmniRoute refused {path} (HTTP {e.code}): the quota key needs manage scope. "
+                                 "Set server.quotaKey (t3-omniroute-sync config).")
+        raise OmniRouteError(f"OmniRoute answered {path} with HTTP {e.code}.")
     except (urllib.error.URLError, OSError) as e:
         raise OmniRouteError(f"Can't reach {base_url} for quota ({getattr(e, 'reason', e)}).")
     except ValueError:
-        raise OmniRouteError("/api/usage/quota didn't return JSON.")
+        raise OmniRouteError(f"{path} didn't return JSON.")
+
+
+def fetch_quota(base_url: str, api_key: str, timeout: float = 15.0) -> Dict[str, Any]:
+    """{"providers": /api/usage/quota connections, "limits": /api/usage/provider-limits caches by connection id}.
+    The connection list is required; the per-window limits are optional (older OmniRoute: {})."""
+    data = _get_usage(base_url, api_key, "/api/usage/quota", timeout)
     if not isinstance(data, dict) or not isinstance(data.get("providers"), list):
         raise OmniRouteError("Unexpected response from /api/usage/quota.")
-    return data
+    try:
+        caches = _get_usage(base_url, api_key, "/api/usage/provider-limits", timeout).get("caches")
+    except (OmniRouteError, AttributeError):
+        caches = None
+    return {"providers": data["providers"], "limits": caches if isinstance(caches, dict) else {}}
