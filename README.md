@@ -70,6 +70,7 @@ OmniRoute lists reasoning variants as separate models (`-low`, `-medium`, `-high
 | Option | Meaning |
 |---|---|
 | `--status` | Show the current Omniroute setup in T3 and exit |
+| `config` | Edit the daemon's config in a full-screen editor (see [Daemon](#daemon)) |
 | `daemon` | Keep models fresh and serve quota to T3 (see [Daemon](#daemon)) |
 | `install-service` | Write a launchd/systemd unit for the daemon (not started) |
 | `--dry-run` | Show what would change, write nothing |
@@ -120,6 +121,25 @@ OMNIROUTE_API_KEY=sk-… python3 sync.py -y --url 192.168.1.20 \
 | `naming.style` | `prefix`, `short-prefix`, `suffix`, `short-suffix` or `none` |
 | `naming.groupReasoning` | Fold reasoning levels into one model |
 | `daemon.*` | Re-sync and quota intervals (seconds), quota endpoint port and address |
+
+**Editing it.** Run `python3 sync.py config` (or `t3-omniroute-sync config`) for a full-screen editor:
+
+```
+ OmniRoute → T3 Code · daemon config            ~/.config/t3-omniroute-sync/daemon.json
+ ✓ http://192.168.1.20:20128: 214 models · quota OK (3 accounts)
+
+ ❯ Server address             (auto)  empty = the one saved in T3
+   Include                    antigravity/*, claude/*  wildcards, comma-separated
+   Exclude                    *gemini*  wildcards, comma-separated
+   Name style                 short-prefix  ←/→ to change
+   …
+ Preview: 3 models in T3
+ [AG] Claude Opus 5.5
+ [AG] Claude Sonnet 5.5 (low/high)
+ [A] Claude Haiku 5.5
+ ↑↓ move  ⏎ edit  ←→ change  t test  s save  y save+sync  q quit
+```
+The preview shows what your rules import from the live catalog as you edit. Providers and pinned models open a checklist. `t` tests the server and quota key, `s` saves (a running daemon picks it up on its next cycle), `y` saves and syncs T3 right away. Keys are never shown, only masked. You can also edit the JSON by hand.
 
 **Keys.** `/api/usage/*` needs an OmniRoute key with **manage** scope (a plain chat key gets 401/403; the daemon then logs why and keeps syncing models). Put it in `server.quotaKey`. Keys are never written to T3's settings, logs or responses.
 

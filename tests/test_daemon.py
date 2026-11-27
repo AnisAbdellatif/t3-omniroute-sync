@@ -150,6 +150,35 @@ class Config(unittest.TestCase):
         self.assertEqual(current["cfg"]["models"]["include"], ["b/*"])
 
 
+class ConfigEditor(unittest.TestCase):
+    F = {f[0]: f for f in sync.CONFIG_FIELDS}
+
+    def test_set_and_display(self):
+        cfg = sync.copy.deepcopy(sync.CONFIG_DEFAULTS)
+        sync.set_field(cfg, self.F["url"], "192.168.1.20")
+        sync.set_field(cfg, self.F["include"], " a/claude-* , *-pro ,")
+        sync.set_field(cfg, self.F["port"], "20131")
+        sync.set_field(cfg, self.F["intervalQuota"], "1.5")
+        sync.set_field(cfg, self.F["key"], "sk-1234567890abcdef")
+        self.assertEqual(cfg["server"]["url"], "http://192.168.1.20:20128")
+        self.assertEqual(cfg["models"]["include"], ["a/claude-*", "*-pro"])
+        self.assertEqual((cfg["daemon"]["port"], cfg["daemon"]["intervalQuota"]), (20131, 1.5))
+        self.assertNotIn("1234567890", sync.field_display(cfg, self.F["key"]))  # masked
+        self.assertEqual(sync.field_raw(cfg, self.F["key"]), "")  # keys never pre-filled
+        self.assertEqual(sync.field_display(cfg, self.F["providers"]), "all")
+        self.assertEqual(sync.field_display(cfg, self.F["port"]), "20131")
+        for fid, bad in (("port", "70000"), ("port", "1.5"), ("intervalModels", "0"), ("intervalModels", "x")):
+            with self.assertRaises(ValueError):
+                sync.set_field(cfg, self.F[fid], bad)
+        self.assertEqual(cfg["daemon"]["port"], 20131)  # unchanged after bad input
+
+    def test_preview(self):
+        cfg = sync.copy.deepcopy(sync.CONFIG_DEFAULTS)
+        cfg["models"].update(include=["a/*"], pinned=["b/x"])
+        names = [e["slug"] for e in sync.preview_entries(cfg, ["a/m", "a/m-high", "b/x", "b/y"])]
+        self.assertEqual(names, ["a/m", "b/x"])  # a/m-high folded into a/m
+
+
 class QuotaMapping(unittest.TestCase):
     def test_map(self):
         out = sync.map_quota({"providers": [
