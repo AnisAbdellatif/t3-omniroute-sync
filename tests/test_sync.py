@@ -124,9 +124,17 @@ class CustomModels(unittest.TestCase):
         body = json.dumps({"models": {"antigravity": [{"id": "gemini-4-argon", "source": "manual"}]}}).encode()
         with mock.patch("urllib.request.urlopen", return_value=io.BytesIO(body)):
             self.assertEqual(sync.fetch_custom_models("http://x", "k"), ["antigravity/gemini-4-argon"])
-        with mock.patch("urllib.request.urlopen", side_effect=OSError("down")):
-            self.assertEqual(sync.fetch_custom_models("http://x", "k"), [])
+        with mock.patch("urllib.request.urlopen", side_effect=OSError("down")):  # must not look like "no custom models"
+            self.assertRaises(sync.OmniRouteError, sync.fetch_custom_models, "http://x", "k")
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GatewayDiscovery(unittest.TestCase):
+    def test_instance_drops_discovery_var(self):  # any value, even "0", turns discovery on
+        old = {"environment": [{"name": "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", "value": "0"},
+                               {"name": "KEEP", "value": "x"}]}
+        names = [e["name"] for e in sync.build_instance(old, "http://h:1", "~/c", [])["environment"]]
+        self.assertEqual(names, ["KEEP", "ANTHROPIC_BASE_URL"])

@@ -20,14 +20,24 @@ import argparse
 import datetime
 import getpass
 import glob
+import hmac
 import json
+import logging
 import os
 import re
+import secrets
+import shlex
 import shutil
+import signal
 import sys
 import tempfile
+import threading
+import time
 import urllib.error
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
+from xml.sax.saxutils import escape as xml_escape
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
@@ -43,9 +53,14 @@ except ImportError:  # pragma: no cover
 T3_SETTINGS_PATH = os.path.expanduser("~/.t3/userdata/settings.json")
 OMNIROUTE_CLI_CONFIG = os.path.expanduser("~/.omniroute/config.json")
 DEFAULT_HOME_PATH = "~/claude_omniroute"
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 DEFAULT_PORT = 20128
 INSTANCE_ID = "omniroute"
+CONFIG_DIR = os.path.join(os.path.expanduser(os.environ.get("XDG_CONFIG_HOME", "~/.config")), "t3-omniroute-sync")
+DAEMON_CONFIG = os.path.join(CONFIG_DIR, "daemon.json")
+DEFAULT_TOKEN_FILE = os.path.join(CONFIG_DIR, "quota-token")
+DEFAULT_QUOTA_PORT = 20130
+QUOTA_STALE_AFTER = 600  # seconds; older data gets a 503 so T3 shows a read failure, not stale numbers
 DISPLAY_NAME = "Omniroute"
 
 EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"]
@@ -302,8 +317,14 @@ def fetch_custom_models(base_url: str, api_key: str, timeout: float = 15.0) -> L
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             models = json.loads(resp.read().decode("utf-8", "replace")).get("models") or {}
         return [f"{prov}/{m['id']}" for prov, ms in models.items() for m in ms if isinstance(m, dict) and m.get("id")]
-    except (urllib.error.URLError, OSError, ValueError, AttributeError, TypeError):
+    except urllib.error.HTTPError as e:
+        if e.code >= 500:  # transient: returning [] would silently drop the hand-added models
+            raise OmniRouteError(f"OmniRoute answered /api/provider-models with HTTP {e.code}.")
         return []  # older OmniRoute or no access: the /v1/models list is still usable
+    except (urllib.error.URLError, OSError) as e:
+        raise OmniRouteError(f"Connection to {base_url} failed while listing custom models: {getattr(e, 'reason', e)}")
+    except (ValueError, AttributeError, TypeError):
+        return []
 
 
 # --------------------------------------------------------------------------- #
@@ -407,6 +428,7 @@ def read_json(path: str) -> Dict[str, Any]:
 
 
 def write_json_atomic(path: str, data: Dict[str, Any], mode: Optional[int] = None) -> None:
+    path = os.path.realpath(path)  # renaming over a symlink would replace it with a regular file
     directory = os.path.dirname(path) or "."
     fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=directory)
     try:
@@ -461,7 +483,8 @@ def write_claude_home(home_path: str, base_url: str, api_key: str) -> str:
     env = settings.setdefault("env", {})
     env["ANTHROPIC_BASE_URL"] = base_url
     env["ANTHROPIC_AUTH_TOKEN"] = api_key
-    env["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"] = "0"  # only the models picked in the wizard
+    # Claude Code enables discovery for any non-empty value (even "0"), so it must be unset
+    env.pop("CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", None)
     if os.path.exists(path):
         backup_file(path, keep=3)
     write_json_atomic(path, settings, mode=0o600)  # holds the API key
@@ -560,8 +583,10 @@ def share_settings(home_path: str, source_path: str = "~/.claude") -> List[str]:
 
 def build_instance(existing: Dict[str, Any], base_url: str, home_path: str, entries: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Update (or create) the T3 provider instance, preserving unrelated user settings."""
-    wanted = {"ANTHROPIC_BASE_URL": base_url, "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "0"}
-    env = [dict(e) for e in existing.get("environment", [])]
+    wanted = {"ANTHROPIC_BASE_URL": base_url}
+    # Claude Code enables discovery for any non-empty value (even "0"), so it must be unset
+    env = [dict(e) for e in existing.get("environment", [])
+           if e.get("name") != "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"]
     for name, value in wanted.items():
         for e in env:
             if e.get("name") == name:
@@ -609,6 +634,15 @@ def cmd_status() -> int:
         slug = m.get("slug") if isinstance(m, dict) else m
         name = m.get("name", slug) if isinstance(m, dict) else m
         print(f"    • {name}  [{slug}]")
+    cfg = load_daemon_config()
+    print(f"Daemon config: {DAEMON_CONFIG}" + ("" if cfg else " (none yet — run the wizard or `daemon` once)"))
+    if cfg:
+        print(f"  Selection: providers={cfg.get('providers') or '(Claude-serving)'} models={cfg.get('models') or '(Claude models)'}"
+              f" all={bool(cfg.get('all'))} tag={cfg.get('source_tag') or 'prefix'}")
+        print(f"  OmniRoute key for daemon: {'saved in config' if cfg.get('key') else 'from the Claude folder / OMNIROUTE_API_KEY'}")
+    print(f"Quota endpoint: http://127.0.0.1:{DEFAULT_QUOTA_PORT}/quota (default port), token in {DEFAULT_TOKEN_FILE}"
+          + ("" if os.path.exists(DEFAULT_TOKEN_FILE) else " (created on first `daemon` start)"))
+    print("  Add it once in T3 Code: Settings → Providers → Usage providers → Add HTTP source (URL + bearer token).")
     return 0
 
 
@@ -758,6 +792,15 @@ def cmd_setup(args: argparse.Namespace) -> int:
     backup = backup_file(T3_SETTINGS_PATH)
     instances[INSTANCE_ID] = build_instance(existing, url, args.home_path, entries)
     write_json_atomic(T3_SETTINGS_PATH, settings)
+    # Remember the selection for `daemon`. A rule (flags/defaults) picks up new matching
+    # models; a hand-picked list is saved as an exact-match regex, so it stays fixed.
+    hand_picked = not (args.yes or args.models or args.all)
+    save_daemon_config({
+        "url": url, "home_path": args.home_path, "all": args.all,
+        "source_tag": args.source_tag, "no_group": args.no_group,
+        "providers": ",".join(sorted({provider_of(m) for m in picked})) if hand_picked else args.providers,
+        "models": "^(?:%s)$" % "|".join(map(re.escape, picked)) if hand_picked else args.models,
+    })
 
     print(green("\n  ✓ All done!"))
     print(f"  • Claude folder ready : {os.path.expanduser(args.home_path)}")
@@ -774,8 +817,293 @@ def cmd_setup(args: argparse.Namespace) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------- #
+# Daemon: keep customModels fresh + serve OmniRoute quota to T3 Code
+# --------------------------------------------------------------------------- #
+
+log = logging.getLogger("t3-omniroute-sync")
+SELECTION_KEYS = ("providers", "models", "all", "source_tag", "no_group")
+
+
+def load_daemon_config() -> Dict[str, Any]:
+    return read_json(DAEMON_CONFIG)
+
+
+def save_daemon_config(updates: Dict[str, Any]) -> Dict[str, Any]:
+    cfg = load_daemon_config()
+    cfg.update(updates)
+    os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
+    write_json_atomic(DAEMON_CONFIG, cfg, mode=0o600)  # may hold the OmniRoute key
+    return cfg
+
+
+def sync_models(url: str, key: str, sel: argparse.Namespace, dry_run: bool = False) -> List[str]:
+    """Re-sync customModels from the live catalog. Returns the change lines ([] = nothing to do).
+    Raises OmniRouteError (and writes nothing) if OmniRoute fails or the selection is empty."""
+    ids = fetch_models(url, key)
+    picked = pick_models(ids, argparse.Namespace(**vars(sel), yes=True))
+    if not picked:
+        raise OmniRouteError("The saved selection matches 0 models; keeping the current list.")
+    entries = build_entries(picked, set(ids), sel.source_tag or "prefix", group=not sel.no_group)
+
+    settings = read_json(T3_SETTINGS_PATH)  # re-read right before writing: T3 rewrites this file too
+    inst = settings.get("providerInstances", {}).get(INSTANCE_ID)
+    if not isinstance(inst, dict):
+        raise OmniRouteError("No Omniroute provider in T3 settings yet. Run the wizard first: python3 sync.py")
+    old = inst.get("config", {}).get("customModels", [])
+    if old == entries:
+        return []
+    before = {e.get("slug"): e for e in old if isinstance(e, dict)}
+    after = {e["slug"]: e for e in entries}
+    changes = ([f"+ {s}" for s in after if s not in before] + [f"- {s}" for s in before if s not in after]
+               + [f"~ {s}" for s in after if s in before and before[s] != after[s]]) or ["~ order"]
+    if not dry_run:
+        backup_file(T3_SETTINGS_PATH)  # copies the content; backups stay next to the (maybe symlinked) path
+        inst.setdefault("config", {})["customModels"] = entries  # the only key the daemon touches
+        write_json_atomic(T3_SETTINGS_PATH, settings)
+    return changes
+
+
+def fetch_quota(base_url: str, api_key: str, timeout: float = 15.0) -> Dict[str, Any]:
+    req = urllib.request.Request(base_url + "/api/usage/quota",
+                                 headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise OmniRouteError(f"OmniRoute refused /api/usage/quota (HTTP {e.code}): the key needs manage scope. "
+                                 "Export a manage-scope key as OMNIROUTE_API_KEY and restart the daemon.")
+        raise OmniRouteError(f"OmniRoute answered /api/usage/quota with HTTP {e.code}.")
+    except (urllib.error.URLError, OSError) as e:
+        raise OmniRouteError(f"Can't reach {base_url} for quota ({getattr(e, 'reason', e)}).")
+    except ValueError:
+        raise OmniRouteError("/api/usage/quota didn't return JSON.")
+    if not isinstance(data, dict) or not isinstance(data.get("providers"), list):
+        raise OmniRouteError("Unexpected response from /api/usage/quota.")
+    return data
+
+
+def map_quota(data: Dict[str, Any]) -> Dict[str, Any]:
+    """OmniRoute /api/usage/quota -> T3 Code HTTP quota source (version 1).
+    shortcut: /quota carries no window type, so every window is kind "other"; map
+    /api/usage/provider-limits instead if session/weekly windows are wanted."""
+    accounts = []
+    for p in data.get("providers", []):
+        if not isinstance(p, dict) or not isinstance(p.get("percentRemaining"), (int, float)):
+            continue  # null = unknown, not "100% remaining"
+        provider = str(p.get("provider") or "unknown")
+        name = str(p.get("name") or provider)
+        window: Dict[str, Any] = {"id": "quota", "kind": "other", "label": "Quota",
+                                  "usedPercent": max(0.0, min(100.0, 100.0 - float(p["percentRemaining"])))}
+        if p.get("resetAt"):
+            window["resetsAt"] = str(p["resetAt"])
+        label = provider_label(provider)
+        accounts.append({"id": str(p.get("connectionId") or provider),
+                         "label": label if name in (provider, label) else f"{label} · {name}",
+                         "providerInstanceId": INSTANCE_ID, "windows": [window]})
+    return {"version": 1, "accounts": accounts}
+
+
+def load_or_create_token(path: str) -> Tuple[str, bool]:
+    """(token, created). The token guards the local quota endpoint; the file is mode 600."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            token = f.read().strip()
+        if token:
+            return token, False
+    except FileNotFoundError:
+        pass
+    os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
+    token = secrets.token_urlsafe(32)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(token + "\n")
+    return token, True
+
+
+def make_quota_handler(cache: SimpleNamespace, token: str, stale_after: float = QUOTA_STALE_AFTER):
+    expected = f"Bearer {token}".encode()
+
+    class QuotaHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # serves only the cache; OmniRoute is never called here (T3 times out at 10s)
+            if self.path.split("?", 1)[0].rstrip("/") != "/quota":
+                return self._send(404, {"error": "not found"})
+            if not hmac.compare_digest(self.headers.get("Authorization", "").encode("utf-8", "replace"), expected):
+                return self._send(401, {"error": "unauthorized"})
+            data, at = cache.data, cache.at
+            if data is None or time.monotonic() - at > stale_after:
+                return self._send(503, {"error": "quota data unavailable or stale"})
+            self._send(200, data)
+
+        def _send(self, code: int, body: Dict[str, Any]) -> None:
+            raw = json.dumps(body).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, fmt: str, *a: Any) -> None:  # request line only, never headers
+            log.debug("quota endpoint: " + fmt, *a)
+
+    return QuotaHandler
+
+
+def refresh_quota(cache: SimpleNamespace, url: str, key: str) -> None:
+    """Refresh the cache; on failure keep the last good data. Logs only when the state changes."""
+    try:
+        cache.data, cache.at, err = map_quota(fetch_quota(url, key)), time.monotonic(), None
+    except OmniRouteError as e:
+        err = str(e)
+    if err != cache.error:
+        if err:
+            log.warning("quota: %s (serving last good data, if any)", err)
+        else:
+            log.info("quota: OK, %d account(s)", len(cache.data["accounts"]))
+        cache.error = err
+
+
+def _every(interval: float, fn, stop: threading.Event) -> None:
+    while not stop.is_set():
+        try:
+            fn()
+        except Exception as e:  # keep looping; the next cycle may succeed
+            log.warning("%s", e)
+        stop.wait(interval)
+
+
+def daemon_connection(args: argparse.Namespace) -> Tuple[str, str, argparse.Namespace]:
+    """Merge flags over the saved daemon config, save the result, return (url, key, selection)."""
+    cfg = load_daemon_config()
+    home_path = cfg.get("home_path") or args.home_path
+    saved_url, saved_key = saved_connection(home_path)
+    updates = {k: getattr(args, k) for k in SELECTION_KEYS if getattr(args, k) not in (None, False)}
+    if args.url:
+        updates["url"] = args.url
+    if args.key and args.key != cfg.get("key"):
+        updates["key"] = args.key  # so a launchd/systemd service finds it; the file is mode 600
+    if updates and not args.dry_run:
+        cfg = save_daemon_config(updates)
+    else:
+        cfg = dict(cfg, **updates)
+    url = normalize_url(cfg.get("url") or saved_url or f"http://localhost:{DEFAULT_PORT}")
+    key = cfg.get("key") or saved_key
+    if not key:
+        raise OmniRouteError("No OmniRoute key: run the wizard, or export OMNIROUTE_API_KEY.")
+    return url, key, argparse.Namespace(**{k: cfg.get(k) for k in SELECTION_KEYS})
+
+
+def cmd_daemon(args: argparse.Namespace) -> int:
+    logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    url, key, sel = daemon_connection(args)
+
+    def models_cycle() -> None:
+        try:
+            changes = sync_models(url, key, sel, args.dry_run)
+        except OmniRouteError as e:
+            log.warning("models: %s (keeping the current list)", e)
+            return
+        if changes:
+            log.info("models: %s %d change(s): %s", "would apply" if args.dry_run else "applied",
+                     len(changes), ", ".join(changes))
+        else:
+            log.info("models: up to date")
+
+    if args.once:
+        models_cycle()
+        try:
+            print(json.dumps(map_quota(fetch_quota(url, key)), indent=2))
+        except OmniRouteError as e:
+            log.warning("quota: %s", e)
+        return 0
+
+    token, created = load_or_create_token(args.token_file)
+    cache = SimpleNamespace(data=None, at=0.0, error="")
+    server = ThreadingHTTPServer((args.bind, args.port), make_quota_handler(cache, token))
+    endpoint = f"http://{args.bind}:{server.server_address[1]}/quota"
+    log.info("quota endpoint: %s (token file %s)", endpoint, args.token_file)
+    if created:  # the token goes to a terminal only, never into a service log
+        shown = token if sys.stdout.isatty() else f"(see {args.token_file})"
+        print(f"\nAdd this in T3 Code → Settings → Providers → Usage providers → Add HTTP source:\n"
+              f"  URL:   {endpoint}\n  Token: {shown}\n", flush=True)
+    stop = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.set())
+    threads = [threading.Thread(target=server.serve_forever, daemon=True),
+               threading.Thread(target=_every, args=(args.interval_models, models_cycle, stop), daemon=True),
+               threading.Thread(target=_every, args=(args.interval_quota, lambda: refresh_quota(cache, url, key), stop), daemon=True)]
+    for t in threads:
+        t.start()
+    while not stop.wait(1):
+        pass
+    log.info("shutting down")
+    server.shutdown()
+    server.server_close()
+    return 0
+
+
+SERVICE_LABEL = "com.github.anisabdellatif.t3-omniroute-sync"
+
+
+def cmd_install_service(args: argparse.Namespace) -> int:
+    """Write a launchd agent (macOS) or systemd user unit (Linux). Does not load it."""
+    argv = [sys.executable, os.path.abspath(__file__), "daemon", "--port", str(args.port), "--bind", args.bind,
+            "--interval-models", str(args.interval_models), "--interval-quota", str(args.interval_quota)]
+    if sys.platform == "darwin":
+        path = os.path.expanduser(f"~/Library/LaunchAgents/{SERVICE_LABEL}.plist")
+        logf = os.path.expanduser("~/Library/Logs/t3-omniroute-sync.log")
+        args_xml = "".join(f"\n    <string>{xml_escape(a)}</string>" for a in argv)
+        body = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{SERVICE_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>{args_xml}
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>{logf}</string>
+  <key>StandardErrorPath</key><string>{logf}</string>
+</dict>
+</plist>
+"""
+        start = f"launchctl bootstrap gui/$(id -u) {path}"
+    else:
+        path = os.path.expanduser("~/.config/systemd/user/t3-omniroute-sync.service")
+        body = f"""[Unit]
+Description=t3-omniroute-sync daemon (OmniRoute models + quota for T3 Code)
+After=network-online.target
+
+[Service]
+ExecStart={" ".join(map(shlex.quote, argv))}
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+"""
+        start = "systemctl --user daemon-reload && systemctl --user enable --now t3-omniroute-sync"
+    if args.dry_run:
+        print(f"# would write {path}\n{body}")
+        return 0
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(body)
+    print(green(f"  ✓ Wrote {path}"))
+    print("  The service reads the key from the daemon config, so run once first:")
+    print("    OMNIROUTE_API_KEY=<manage-scope key> python3 sync.py daemon --once")
+    print(f"  Then start it:\n    {start}")
+    return 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
-    p = argparse.ArgumentParser(description="Set up OmniRoute as a provider in T3 Code. Run with no options for the guided wizard.")
+    p = argparse.ArgumentParser(
+        description="Set up OmniRoute as a provider in T3 Code. Run with no options for the guided wizard.",
+        epilog="Commands: 'daemon' keeps the model list fresh and serves OmniRoute quota to T3 Code; "
+               "'install-service' writes a launchd/systemd unit for it (not started).")
+    p.add_argument("command", nargs="?", choices=["daemon", "install-service"], help="Run without a command for the wizard")
     p.add_argument("--url", help="OmniRoute address (skips the question's default)")
     p.add_argument("--key", help="OmniRoute API key (or set OMNIROUTE_API_KEY)")
     p.add_argument("--home-path", default=DEFAULT_HOME_PATH, help=f"Claude config folder (default {DEFAULT_HOME_PATH})")
@@ -790,12 +1118,23 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--dry-run", action="store_true", help="Show what would change, write nothing")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     p.add_argument("--status", action="store_true", help="Show the current T3 Omniroute setup and exit")
+    d = p.add_argument_group("daemon / install-service")
+    d.add_argument("--interval-models", type=float, default=600, help="Seconds between model re-syncs (default 600)")
+    d.add_argument("--interval-quota", type=float, default=60, help="Seconds between quota refreshes (default 60)")
+    d.add_argument("--port", type=int, default=DEFAULT_QUOTA_PORT, help=f"Quota endpoint port (default {DEFAULT_QUOTA_PORT})")
+    d.add_argument("--bind", default="127.0.0.1", help="Quota endpoint address (default 127.0.0.1)")
+    d.add_argument("--token-file", default=DEFAULT_TOKEN_FILE, help=f"Bearer token for the quota endpoint (default {DEFAULT_TOKEN_FILE})")
+    d.add_argument("--once", action="store_true", help="daemon: sync models once, print the quota JSON, exit")
     args = p.parse_args(argv)
     if os.environ.get("OMNIROUTE_API_KEY") and not args.key:
         args.key = os.environ["OMNIROUTE_API_KEY"]
 
     os.environ.setdefault("ESCDELAY", "25")
     try:
+        if args.command == "daemon":
+            return cmd_daemon(args)
+        if args.command == "install-service":
+            return cmd_install_service(args)
         if args.link_only:
             return cmd_link(args.home_path)
         return cmd_status() if args.status else cmd_setup(args)

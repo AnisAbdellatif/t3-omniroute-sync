@@ -70,6 +70,8 @@ OmniRoute lists reasoning variants as separate models (`-low`, `-medium`, `-high
 | Option | Meaning |
 |---|---|
 | `--status` | Show the current Omniroute setup in T3 and exit |
+| `daemon` | Keep models fresh and serve quota to T3 (see [Daemon](#daemon)) |
+| `install-service` | Write a launchd/systemd unit for the daemon (not started) |
 | `--dry-run` | Show what would change, write nothing |
 | `-y`, `--yes` | No questions; use flags and defaults |
 | `--url`, `--key` | Address and key. The key can also come from `OMNIROUTE_API_KEY`. |
@@ -90,11 +92,47 @@ OMNIROUTE_API_KEY=sk-… python3 sync.py -y --url 192.168.1.20 \
   --providers antigravity --source-tag short-prefix
 ```
 
+## Daemon
+`daemon` runs in the background and does two things:
+
+1. **Keeps the model list fresh.** Every `--interval-models` seconds (default 600) it re-reads `/v1/models` and rewrites `customModels` in T3's settings **only if the result differs** (backup only when it writes). If OmniRoute is unreachable or errors, the current list is kept: it never writes an empty or partial list. T3 picks up the change without a restart (it watches `settings.json`).
+2. **Shows OmniRoute quota in T3 Code** (Usage → Limits, thread details). It serves `GET http://127.0.0.1:20130/quota` in T3's HTTP quota source format, from a cache refreshed every `--interval-quota` seconds (default 60) from OmniRoute's `/api/usage/quota`. One account per OmniRoute connection; connections with unknown quota are left out. Data older than 10 minutes gets HTTP 503.
+
+**Selection.** The wizard saves your selection to `~/.config/t3-omniroute-sync/daemon.json` (mode `600`). A selection made by rule (`-y`, `--models`, `--all`) **adds new matching models automatically**. A hand-picked list from the checklist stays fixed; re-run the wizard to change it. Selection flags passed to `daemon` (`--providers`, `--models`, `--all`, `--source-tag`, `--no-group`) override and update the saved selection.
+
+**Key.** `/api/usage/*` needs an OmniRoute key with **manage** scope (a plain chat key gets 401/403; the daemon then logs why and keeps syncing models). A key passed with `--key` or `OMNIROUTE_API_KEY` is saved in `daemon.json` so a service can use it. It is never written to T3's settings, logs or responses.
+
+```sh
+OMNIROUTE_API_KEY=<manage-scope key> python3 sync.py daemon --once --dry-run   # what would change + the quota JSON
+OMNIROUTE_API_KEY=<manage-scope key> python3 sync.py daemon                     # run in the foreground
+```
+On first start it creates a random bearer token in `~/.config/t3-omniroute-sync/quota-token` (mode `600`) and prints the URL and token. Add them **once** in T3 Code: *Settings → Providers → Usage providers → Add HTTP source*. The daemon can't do this for you.
+
+**Run as a service.** `install-service` writes the unit but doesn't start it:
+
+```sh
+python3 sync.py install-service      # macOS: ~/Library/LaunchAgents/…plist (RunAtLoad, KeepAlive, log in ~/Library/Logs)
+                                     # Linux: ~/.config/systemd/user/t3-omniroute-sync.service
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.github.anisabdellatif.t3-omniroute-sync.plist
+systemctl --user daemon-reload && systemctl --user enable --now t3-omniroute-sync   # Linux
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--interval-models S` | Seconds between model re-syncs (default 600) |
+| `--interval-quota S` | Seconds between quota refreshes (default 60) |
+| `--port N`, `--bind ADDR` | Quota endpoint (default `127.0.0.1:20130`) |
+| `--token-file PATH` | Bearer token file (default `~/.config/t3-omniroute-sync/quota-token`) |
+| `--once` | Sync models once, print the quota JSON, exit (add `--dry-run` to write nothing) |
+
+Quota windows are labelled *Quota* with kind `other`: OmniRoute's `/api/usage/quota` reports a per-connection rate-limit signal, not session/weekly windows.
+
 ## Troubleshooting
 
 - **"Couldn't find T3 Code's settings"**: open T3 Code once, then re-run.
 - **"OmniRoute rejected the API key"**: create or copy a key in the OmniRoute dashboard under *API Keys*.
 - **Models don't show up**: restart T3 Code.
+- **Quota source shows "Could not read the HTTP quota source"**: check `daemon` is running and its log. A 401/403 from OmniRoute means the key lacks manage scope.
 - **Undo**: restore the newest `~/.t3/userdata/settings.json.bak.*` file.
 
 ## Development

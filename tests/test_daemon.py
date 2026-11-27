@@ -1,0 +1,161 @@
+import argparse, glob, json, os, sys, tempfile, threading, time, unittest, urllib.error, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import sync
+
+
+class FakeOmniRoute(BaseHTTPRequestHandler):
+    routes = {}  # path -> (status, body)
+
+    def do_GET(self):
+        code, body = self.routes.get(self.path, (404, {}))
+        raw = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def log_message(self, *a):
+        pass
+
+
+def serve(handler):
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+
+
+SEL = argparse.Namespace(providers="a", models=None, all=True, source_tag="none", no_group=False)
+
+
+class ModelSync(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.path = os.path.join(self.tmp, "settings.json")
+        self.settings = {"other": 1, "providerInstances": {"omniroute": {"driver": "claudeAgent",
+                         "environment": [{"name": "X", "value": "y"}], "config": {"homePath": "~/c", "customModels": []}}}}
+        with open(self.path, "w") as f:
+            json.dump(self.settings, f)
+        mock.patch.object(sync, "T3_SETTINGS_PATH", self.path).start()
+        self.addCleanup(mock.patch.stopall)
+        FakeOmniRoute.routes = {"/v1/models": (200, {"data": [{"id": "a/m1"}, {"id": "a/m2"}]}),
+                                "/api/provider-models": (200, {"models": {}})}
+        self.srv, self.url = serve(FakeOmniRoute)
+        self.addCleanup(self.srv.shutdown)
+
+    def load(self):
+        return sync.read_json(self.path)
+
+    def test_writes_only_on_change(self):
+        self.assertEqual(sync.sync_models(self.url, "k", SEL), ["+ a/m1", "+ a/m2"])
+        got = self.load()
+        self.assertEqual([e["slug"] for e in got["providerInstances"]["omniroute"]["config"]["customModels"]], ["a/m1", "a/m2"])
+        self.assertEqual(got["other"], 1)  # untouched
+        self.assertEqual(got["providerInstances"]["omniroute"]["environment"], [{"name": "X", "value": "y"}])
+        mtime, backups = os.stat(self.path).st_mtime_ns, glob.glob(self.path + ".bak.*")
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(sync.sync_models(self.url, "k", SEL), [])
+        self.assertEqual(os.stat(self.path).st_mtime_ns, mtime)
+        self.assertEqual(glob.glob(self.path + ".bak.*"), backups)
+
+    def test_dry_run_writes_nothing(self):
+        self.assertEqual(sync.sync_models(self.url, "k", SEL, dry_run=True), ["+ a/m1", "+ a/m2"])
+        self.assertEqual(self.load(), self.settings)
+
+    def test_symlink_survives(self):
+        real_dir = tempfile.mkdtemp()
+        real = os.path.join(real_dir, "settings.json")
+        os.rename(self.path, real)
+        os.symlink(real, self.path)
+        sync.sync_models(self.url, "k", SEL)
+        self.assertTrue(os.path.islink(self.path))
+        self.assertEqual(len(self.load()["providerInstances"]["omniroute"]["config"]["customModels"]), 2)
+        self.assertEqual(os.listdir(real_dir), ["settings.json"])  # no temp/backup files in the symlink target's dir
+
+    def test_unreachable_keeps_list(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        with self.assertRaises(sync.OmniRouteError):
+            sync.sync_models(self.url, "k", SEL)
+        self.assertEqual(self.load(), self.settings)
+
+    def test_custom_models_5xx_keeps_list(self):  # a partial catalog must not drop hand-added models
+        FakeOmniRoute.routes["/api/provider-models"] = (500, {})
+        with self.assertRaises(sync.OmniRouteError):
+            sync.sync_models(self.url, "k", SEL)
+        self.assertEqual(self.load(), self.settings)
+
+    def test_empty_selection_keeps_list(self):
+        sel = argparse.Namespace(**dict(vars(SEL), all=False, models="nomatch"))
+        with self.assertRaises(sync.OmniRouteError):
+            sync.sync_models(self.url, "k", sel)
+        self.assertEqual(self.load(), self.settings)
+
+
+class QuotaMapping(unittest.TestCase):
+    def test_map(self):
+        out = sync.map_quota({"providers": [
+            {"name": "me@x", "provider": "claude", "connectionId": "c1", "percentRemaining": 25, "resetAt": "2026-01-01T00:00:00Z"},
+            {"name": "gemini", "provider": "gemini", "connectionId": "c2", "percentRemaining": None, "resetAt": None},
+            {"name": "openai", "provider": "openai", "connectionId": "c3", "percentRemaining": 120, "resetAt": None},
+        ]})
+        self.assertEqual(out["version"], 1)
+        self.assertEqual([a["id"] for a in out["accounts"]], ["c1", "c3"])  # null = unknown, skipped
+        a1, a3 = out["accounts"]
+        self.assertEqual(a1["label"], "Anthropic · me@x")
+        self.assertEqual(a1["providerInstanceId"], "omniroute")
+        self.assertEqual(a1["windows"], [{"id": "quota", "kind": "other", "label": "Quota", "usedPercent": 75.0,
+                                          "resetsAt": "2026-01-01T00:00:00Z"}])
+        self.assertEqual(a3["label"], "OpenAI")
+        self.assertEqual(a3["windows"][0]["usedPercent"], 0.0)  # clamped
+        self.assertNotIn("resetsAt", a3["windows"][0])
+
+
+class QuotaEndpoint(unittest.TestCase):
+    def setUp(self):
+        self.cache = SimpleNamespace(data={"version": 1, "accounts": []}, at=time.monotonic(), error=None)
+        self.srv, self.url = serve(sync.make_quota_handler(self.cache, "tok", stale_after=60))
+        self.addCleanup(self.srv.shutdown)
+
+    def get(self, auth=None, path="/quota"):
+        req = urllib.request.Request(self.url + path, headers={"Authorization": auth} if auth else {})
+        try:
+            with urllib.request.urlopen(req) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, None
+
+    def test_bearer_auth(self):
+        self.assertEqual(self.get()[0], 401)
+        self.assertEqual(self.get("Bearer nope")[0], 401)
+        self.assertEqual(self.get("Bearer tok"), (200, {"version": 1, "accounts": []}))
+        self.assertEqual(self.get("Bearer tok", "/other")[0], 404)
+
+    def test_stale_is_503(self):
+        self.cache.at = time.monotonic() - 61
+        self.assertEqual(self.get("Bearer tok")[0], 503)
+        self.cache.data = None
+        self.cache.at = time.monotonic()
+        self.assertEqual(self.get("Bearer tok")[0], 503)
+
+    def test_refresh_keeps_last_good_data_on_failure(self):
+        good = self.cache.data
+        sync.refresh_quota(self.cache, "http://127.0.0.1:9", "k")  # nothing listens on port 9
+        self.assertIs(self.cache.data, good)
+        self.assertIn("quota", self.cache.error)
+
+
+class Token(unittest.TestCase):
+    def test_created_private_and_reused(self):
+        path = os.path.join(tempfile.mkdtemp(), "d", "tok")
+        tok, created = sync.load_or_create_token(path)
+        self.assertTrue(created)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        self.assertEqual(sync.load_or_create_token(path), (tok, False))
+
+
+if __name__ == "__main__":
+    unittest.main()
