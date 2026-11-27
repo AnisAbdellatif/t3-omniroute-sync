@@ -100,5 +100,17 @@ class GitFilter(unittest.TestCase):
             self.assertEqual(files.strip_generated_models(passthrough), passthrough)
 
 
+class GitFilterConfig(unittest.TestCase):
+    def test_sets_when_missing_or_broken_keeps_working(self):
+        for current, expect_write in [((1, ""), True), ((0, "/gone/t3-omniroute-sync git-filter\n"), True),
+                                      ((0, "git git-filter\n"), False), ((127, "no git"), False)]:
+            with mock.patch.object(service, "_run", return_value=current) as run:
+                service.ensure_git_filter()
+                writes = [c for c in run.call_args_list if "--get" not in c.args[0]]
+                self.assertEqual(bool(writes), expect_write, current)
+                if writes:
+                    self.assertTrue(writes[0].args[0][-1].endswith("git-filter"))
+
+
 if __name__ == "__main__":
     unittest.main()

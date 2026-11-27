@@ -13,7 +13,7 @@ from .ui import red, yellow
 from .daemon import cmd_daemon
 from .doctor import cmd_doctor
 from .files import strip_generated_models
-from .service import cmd_install_service
+from .service import cmd_install_service, ensure_git_filter
 from .tui import cmd_config
 from .wizard import cmd_link, cmd_setup, cmd_status
 
@@ -54,6 +54,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         args.key = os.environ["OMNIROUTE_API_KEY"]
 
     os.environ.setdefault("ESCDELAY", "25")
+    if args.command != "git-filter" and not args.dry_run:
+        ensure_git_filter()
     try:
         if args.command == "config":
             return cmd_config(args)

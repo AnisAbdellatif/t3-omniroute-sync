@@ -188,13 +188,13 @@ Run `t3-omniroute-sync doctor` first: it checks every link (T3 settings, config,
 - **Undo**: restore the newest `~/.t3/userdata/settings.json.bak.*` file.
 
 ## Versioning T3's settings
-If you keep `~/.t3/userdata/settings.json` in git, the generated model list makes noisy diffs. Have git store it empty:
+If you keep `~/.t3/userdata/settings.json` in git, the generated model list makes noisy diffs. Have git store it empty by opting the file in:
 
 ```sh
 echo 't3/settings.json filter=t3models' >> .gitattributes
-git config filter.t3models.clean "t3-omniroute-sync git-filter"   # per clone/machine
 git add --renormalize t3/settings.json
 ```
+Every run of the tool (wizard, `--link-only`, `daemon`, ...) defines the `t3models` filter in your global git config (`filter.t3models.clean`) if it's missing or points at a command that no longer exists, so every clone on the machine works with no setup. It only affects repos whose `.gitattributes` names `t3models`. Git can't take filter commands from a repo itself, which is why this one step lives outside it.
 Only `providerInstances.omniroute.config.customModels` is emptied; everything else is kept. The daemon refills the list after a restore.
 
 ## Development

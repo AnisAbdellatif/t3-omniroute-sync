@@ -124,6 +124,24 @@ def service_state(platform: str = sys.platform) -> Tuple[Optional[bool], str]:
     return state == "active", ("running" if state == "active" else state)
 
 
+GIT_FILTER_KEY = "filter.t3models.clean"
+
+
+def ensure_git_filter() -> None:
+    """Define the `t3models` clean filter in the global git config, so every clone whose
+    .gitattributes opts in works with no per-clone setup. Repos that don't opt in are unaffected.
+    Leaves a working value alone (the CLI and the service may resolve the command differently)."""
+    code, cur = _run(["git", "config", "--global", "--get", GIT_FILTER_KEY], timeout=5)
+    if code == 127:  # no git
+        return
+    try:
+        works = code == 0 and bool(shutil.which(shlex.split(cur.strip())[0]))
+    except (ValueError, IndexError):
+        works = False
+    if not works:
+        _run(["git", "config", "--global", GIT_FILTER_KEY, shlex.join(service_argv("linux")[:-1] + ["git-filter"])], timeout=5)
+
+
 def start_service(plan: Dict[str, Any], retries: int = 5) -> Tuple[bool, str]:
     """Run the plan's (re)start commands. Command `optional` may fail (stopping what isn't running)."""
     for i, cmd in enumerate(plan["start"]):
