@@ -156,6 +156,7 @@ On first start it creates a random bearer token in `~/.config/t3-omniroute-sync/
 ```sh
 python3 sync.py install-service      # macOS: ~/Library/LaunchAgents/…plist (RunAtLoad, KeepAlive, log in ~/Library/Logs)
                                      # Linux: ~/.config/systemd/user/t3-omniroute-sync.service
+launchctl bootout gui/$(id -u)/com.github.anisabdellatif.t3-omniroute-sync 2>/dev/null   # if already loaded
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.github.anisabdellatif.t3-omniroute-sync.plist
 systemctl --user daemon-reload && systemctl --user enable --now t3-omniroute-sync   # Linux
 launchctl kill HUP gui/$(id -u)/com.github.anisabdellatif.t3-omniroute-sync          # apply config edits now

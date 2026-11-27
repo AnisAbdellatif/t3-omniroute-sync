@@ -155,7 +155,8 @@ def cmd_install_service(args: argparse.Namespace) -> int:
 </dict>
 </plist>
 """
-        start = f"launchctl bootstrap gui/$(id -u) {path}"
+        # bootout first: bootstrapping an already-loaded agent fails with "5: Input/output error"
+        start = f"launchctl bootout gui/$(id -u)/{SERVICE_LABEL} 2>/dev/null; launchctl bootstrap gui/$(id -u) {path}"
         reload_cmd = f"launchctl kill HUP gui/$(id -u)/{SERVICE_LABEL}"
     else:
         path = os.path.expanduser("~/.config/systemd/user/t3-omniroute-sync.service")
