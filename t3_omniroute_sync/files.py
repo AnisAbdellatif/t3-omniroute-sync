@@ -199,3 +199,17 @@ def build_instance(existing: Dict[str, Any], base_url: str, home_path: str, entr
     inst.update({"driver": "claudeAgent", "displayName": existing.get("displayName", DISPLAY_NAME),
                  "environment": env, "enabled": True, "config": config})
     return inst
+
+
+def strip_generated_models(text: str) -> str:
+    """git clean filter for a T3 settings.json kept in a repo: blank the Omniroute customModels the
+    daemon regenerates, so syncs don't show up as diffs. Anything unparseable passes through."""
+    try:
+        data = json.loads(text)
+        models = data["providerInstances"][INSTANCE_ID]["config"]
+    except (ValueError, KeyError, TypeError):
+        return text
+    if not isinstance(models, dict) or not models.get("customModels"):
+        return text
+    models["customModels"] = []
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"  # T3's own format

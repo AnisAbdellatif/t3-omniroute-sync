@@ -13,4 +13,4 @@ The wizard will:
 Only the Python 3.8+ standard library is used — nothing to install.
 """
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"

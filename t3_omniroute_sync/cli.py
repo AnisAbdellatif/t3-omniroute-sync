@@ -3,13 +3,17 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 from typing import List, Optional
 
 from . import __version__
 
 from .common import DAEMON_CONFIG, DEFAULT_HOME_PATH, DEFAULT_QUOTA_PORT, DEFAULT_TOKEN_FILE, OmniRouteError, TAG_STYLES, UserAbort
 from .ui import red, yellow
-from .daemon import cmd_daemon, cmd_install_service
+from .daemon import cmd_daemon
+from .doctor import cmd_doctor
+from .files import strip_generated_models
+from .service import cmd_install_service
 from .tui import cmd_config
 from .wizard import cmd_link, cmd_setup, cmd_status
 
@@ -19,8 +23,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         description="Set up OmniRoute as a provider in T3 Code. Run with no options for the guided wizard. "
                     f"The daemon reads its rules from {DAEMON_CONFIG}; flags given to it apply to that run only.",
         epilog="Commands: 'config' edits the daemon's config in a full-screen editor; 'daemon' keeps the model list fresh and serves OmniRoute quota to T3 Code; "
-               "'install-service' writes a launchd/systemd unit for it (not started).")
-    p.add_argument("command", nargs="?", choices=["config", "daemon", "install-service"], help="Run without a command for the wizard")
+               "'install-service' runs it at login (launchd / systemd / Task Scheduler; --start starts it now); "
+               "'doctor' checks the whole setup; 'git-filter' is a git clean filter for a T3 settings.json kept in a repo.")
+    p.add_argument("command", nargs="?", choices=["config", "daemon", "install-service", "doctor", "git-filter"], help="Run without a command for the wizard")
     p.add_argument("--url", help="OmniRoute address (skips the question's default)")
     p.add_argument("--key", help="OmniRoute API key (or set OMNIROUTE_API_KEY)")
     p.add_argument("--home-path", default=DEFAULT_HOME_PATH, help=f"Claude config folder (default {DEFAULT_HOME_PATH})")
@@ -41,6 +46,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     d.add_argument("--port", type=int, help=f"Quota endpoint port (config default {DEFAULT_QUOTA_PORT})")
     d.add_argument("--bind", help="Quota endpoint address (config default 127.0.0.1)")
     d.add_argument("--token-file", default=DEFAULT_TOKEN_FILE, help=f"Bearer token for the quota endpoint (default {DEFAULT_TOKEN_FILE})")
+    d.add_argument("--log-file", help="daemon: log to this file instead of stderr")
+    d.add_argument("--start", action="store_true", help="install-service: also (re)start the service now")
     d.add_argument("--once", action="store_true", help="daemon: sync models once, print the quota JSON, exit")
     args = p.parse_args(argv)
     if os.environ.get("OMNIROUTE_API_KEY") and not args.key:
@@ -52,6 +59,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             return cmd_config(args)
         if args.command == "daemon":
             return cmd_daemon(args)
+        if args.command == "doctor":
+            return cmd_doctor(args)
+        if args.command == "git-filter":
+            sys.stdout.write(strip_generated_models(sys.stdin.read()))
+            return 0
         if args.command == "install-service":
             return cmd_install_service(args)
         if args.link_only:

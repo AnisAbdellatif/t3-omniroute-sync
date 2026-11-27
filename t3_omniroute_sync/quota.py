@@ -1,6 +1,7 @@
 """OmniRoute quota -> T3 Code HTTP quota source: mapping, cache and local endpoint."""
 from __future__ import annotations
 
+import datetime
 import hmac
 import json
 import os
@@ -141,3 +142,33 @@ def refresh_quota(cache: SimpleNamespace, url: str, key: str) -> None:
         else:
             log.info("quota: OK, %d account(s)", len(cache.data["accounts"]))
         cache.error = err
+
+
+def _resets_in(iso: str, now: datetime.datetime) -> str:
+    try:  # 3.8's fromisoformat doesn't take "Z"
+        at = datetime.datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    except ValueError:
+        return f"resets {iso}"
+    mins = int((at - now).total_seconds() // 60)
+    if mins < 0:
+        return "reset due"
+    d, h, m = mins // 1440, mins // 60 % 24, mins % 60
+    return "resets in " + (f"{d}d {h}h" if d else f"{h}h {m}m" if h else f"{m}m")
+
+
+def quota_lines(data: Dict[str, Any], now: Optional[datetime.datetime] = None, bar: int = 20) -> List[Tuple[str, str]]:
+    """T3 quota JSON -> (text, level) lines for a terminal; level is "title", "ok", "warn" (≥75%) or "high" (≥90%)."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    lines: List[Tuple[str, str]] = []
+    for acc in data.get("accounts", []):
+        lines.append((acc["label"], "title"))
+        width = max([len(w["label"]) for w in acc["windows"]] + [12])
+        for w in acc["windows"]:
+            used = float(w["usedPercent"])
+            filled = int(round(used / 100 * bar))
+            text = f"  {w['label'].ljust(width)}  {'█' * filled}{'░' * (bar - filled)} {used:5.1f}%"
+            if w.get("resetsAt"):
+                text += f"  {_resets_in(w['resetsAt'], now)}"
+            lines.append((text, "high" if used >= 90 else "warn" if used >= 75 else "ok"))
+        lines.append(("", "ok"))
+    return lines or [("OmniRoute reports no quota windows yet.", "ok")]

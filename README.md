@@ -74,7 +74,9 @@ OmniRoute lists reasoning variants as separate models (`-low`, `-medium`, `-high
 | `--status` | Show the current Omniroute setup in T3 and exit |
 | `config` | Edit the daemon's config in a full-screen editor (see [Daemon](#daemon)) |
 | `daemon` | Keep models fresh and serve quota to T3 (see [Daemon](#daemon)) |
-| `install-service` | Write a launchd/systemd unit for the daemon (not started) |
+| `install-service` | Run the daemon at login (launchd / systemd / Task Scheduler); add `--start` to start it now |
+| `doctor` | Check the whole setup and say how to fix what's broken |
+| `git-filter` | Git clean filter: empties the generated Omniroute `customModels` in a versioned copy of T3's settings (see [Versioning T3's settings](#versioning-t3s-settings)) |
 | `--dry-run` | Show what would change, write nothing |
 | `-y`, `--yes` | No questions; use flags and defaults |
 | `--url`, `--key` | Address and key. The key can also come from `OMNIROUTE_API_KEY`. |
@@ -101,7 +103,7 @@ OMNIROUTE_API_KEY=sk-… python3 sync.py -y --url 192.168.1.20 \
 1. **Keeps the model list fresh.** Every `daemon.intervalModels` seconds (default 600) it re-reads `/v1/models` and rewrites `customModels` in T3's settings **only if the result differs** (backup only when it writes). If OmniRoute is unreachable or errors, the current list is kept: it never writes an empty or partial list. T3 picks up the change without a restart (it watches `settings.json`).
 2. **Shows OmniRoute quota in T3 Code** (Usage → Limits, thread details). It serves `GET http://127.0.0.1:20130/quota` in T3's HTTP quota source format, from a cache refreshed every `daemon.intervalQuota` seconds (default 60) from OmniRoute's `/api/usage/quota` (connections) and `/api/usage/provider-limits` (their windows). One account per OmniRoute connection, with its real windows: session/weekly for Claude and Codex, one session/weekly pair per model group for Antigravity ("Claude & GPT Models", "Gemini Models"), request/token limits for API-key connections. Unlimited or unknown windows are left out, as are cached limits of deleted connections. Data older than 10 minutes gets HTTP 503.
 
-**Config file.** The daemon reads `~/.config/t3-omniroute-sync/daemon.json` (mode `600`) at **every cycle**, so edits apply without a restart (send `SIGHUP` to apply them now). It never writes the file: the wizard creates it, and flags given to `daemon` apply to that run only. If the file is broken (say, half-saved), the daemon logs why and keeps the last good config. Port and bind address need a restart.
+**Config file.** The daemon reads `~/.config/t3-omniroute-sync/daemon.json` (mode `600`) at every cycle and **within seconds of any edit** (it watches the file), so no restart is needed. It never writes the file: the wizard creates it, and flags given to `daemon` apply to that run only. If the file is broken (say, half-saved), the daemon logs why and keeps the last good config. Port and bind address need a restart.
 
 ```json
 {
@@ -151,16 +153,15 @@ python3 sync.py daemon                    # run in the foreground
 ```
 On first start it creates a random bearer token in `~/.config/t3-omniroute-sync/quota-token` (mode `600`) and prints the URL and token. Add them **once** in T3 Code: *Settings → Providers → Usage providers → Add HTTP source*. The daemon can't do this for you.
 
-**Run as a service.** `install-service` writes the unit but doesn't start it:
+**Run as a service.** `install-service --start` writes the service for your OS and (re)starts it; without `--start` it only writes it and prints the start command:
 
 ```sh
-python3 sync.py install-service      # macOS: ~/Library/LaunchAgents/…plist (RunAtLoad, KeepAlive, log in ~/Library/Logs)
-                                     # Linux: ~/.config/systemd/user/t3-omniroute-sync.service
-launchctl bootout gui/$(id -u)/com.github.anisabdellatif.t3-omniroute-sync 2>/dev/null   # if already loaded
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.github.anisabdellatif.t3-omniroute-sync.plist
-systemctl --user daemon-reload && systemctl --user enable --now t3-omniroute-sync   # Linux
-launchctl kill HUP gui/$(id -u)/com.github.anisabdellatif.t3-omniroute-sync          # apply config edits now
+t3-omniroute-sync install-service --start
 ```
+- macOS: launchd agent `~/Library/LaunchAgents/com.github.anisabdellatif.t3-omniroute-sync.plist` (RunAtLoad, KeepAlive, log in `~/Library/Logs/t3-omniroute-sync.log`)
+- Linux: systemd user unit `~/.config/systemd/user/t3-omniroute-sync.service` (logs: `journalctl --user -u t3-omniroute-sync`). Without systemd (containers, WSL1) it writes nothing and suggests a crontab `@reboot` line instead.
+- Windows: a Task Scheduler task `t3-omniroute-sync` at logon, run with `pythonw` (no console window); log in `%LOCALAPPDATA%\t3-omniroute-sync\daemon.log`
+
 The service runs plain `daemon`; everything else comes from the config file.
 
 Flags for `daemon` (this run only; they override the config):
@@ -171,17 +172,30 @@ Flags for `daemon` (this run only; they override the config):
 | `--port N`, `--bind ADDR` | Quota endpoint |
 | `--url`, `--key`, `--providers`, `--models`, `--all`, `--source-tag`, `--no-group` | Server and rules |
 | `--token-file PATH` | Bearer token file (default `~/.config/t3-omniroute-sync/quota-token`) |
+| `--log-file PATH` | Log there instead of stderr |
 | `--once` | Sync models once, print the quota JSON, exit (add `--dry-run` to write nothing) |
 
 Older OmniRoute versions without `/api/usage/provider-limits` get one *Quota* window per connection (kind `other`).
 
 ## Troubleshooting
+Run `t3-omniroute-sync doctor` first: it checks every link (T3 settings, config, OmniRoute, your rules, quota, service, endpoint) and says how to fix what's broken. `--status` shows the setup plus service state, endpoint URL and the token command; in the `config` editor, `u` shows live usage bars.
+
 
 - **"Couldn't find T3 Code's settings"**: open T3 Code once, then re-run.
 - **"OmniRoute rejected the API key"**: create or copy a key in the OmniRoute dashboard under *API Keys*.
 - **Models don't show up**: restart T3 Code.
 - **Quota source shows "Could not read the HTTP quota source"**: check `daemon` is running and its log. A 401/403 from OmniRoute means the key lacks manage scope.
 - **Undo**: restore the newest `~/.t3/userdata/settings.json.bak.*` file.
+
+## Versioning T3's settings
+If you keep `~/.t3/userdata/settings.json` in git, the generated model list makes noisy diffs. Have git store it empty:
+
+```sh
+echo 't3/settings.json filter=t3models' >> .gitattributes
+git config filter.t3models.clean "t3-omniroute-sync git-filter"   # per clone/machine
+git add --renormalize t3/settings.json
+```
+Only `providerInstances.omniroute.config.customModels` is emptied; everything else is kept. The daemon refills the list after a restore.
 
 ## Development
 
@@ -196,9 +210,11 @@ The code is the `t3_omniroute_sync` package (`python3 -m t3_omniroute_sync` also
 | `cli` | argument parsing, entry point |
 | `wizard` | first-run wizard, `--status`, `--link-only` |
 | `config` | the daemon config file and model rules |
-| `daemon` | `daemon`, `install-service` |
+| `daemon` | `daemon` |
+| `service` | `install-service`, service state |
+| `doctor` | `doctor`, endpoint probe |
 | `quota` | quota mapping, cache and local endpoint |
-| `tui` | `config` editor |
+| `tui` | `config` editor and usage page |
 | `omniroute`, `naming`, `files`, `ui`, `common` | OmniRoute API, model names, T3/Claude files, terminal helpers, constants |
 
 The version lives only in `t3_omniroute_sync/__init__.py`.

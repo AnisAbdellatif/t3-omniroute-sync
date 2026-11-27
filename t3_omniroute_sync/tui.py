@@ -12,7 +12,7 @@ from .ui import _curses_checklist, curses, dim, green, mask
 from .omniroute import fetch_models, fetch_quota, normalize_url
 from .naming import build_entries, pretty_name, provider_label, provider_of
 from .config import load_config, resolve_server, save_config, select_models, split_list
-from .quota import map_quota
+from .quota import map_quota, quota_lines
 from .daemon import sync_models
 
 
@@ -213,6 +213,40 @@ def _config_app(stdscr, cfg: Dict[str, Any]) -> bool:
         except curses.error:
             pass
 
+    def usage_page() -> None:
+        """Live quota, as T3 will show it. ↑↓ scroll, r refresh, any other key back."""
+        top, lines = 0, None
+        while True:
+            if lines is None:
+                say("Fetching quota…")
+                draw()
+                srv = resolved_server(cfg)["server"]
+                try:
+                    lines = quota_lines(map_quota(fetch_quota(srv["url"], srv["quotaKey"], timeout=8)))
+                    say("")
+                except OmniRouteError as e:
+                    return say(f"✗ {e}", "red")
+            stdscr.erase()
+            h, w = stdscr.getmaxyx()
+            put(0, 1, "OmniRoute quota", curses.A_BOLD | col("cyan"))
+            put(0, 18, "· what T3's Limits tab shows", curses.A_DIM)
+            attrs = {"title": curses.A_BOLD, "ok": col("green"), "warn": col("yellow"), "high": col("red") | curses.A_BOLD}
+            body = max(1, h - 3)
+            top = max(0, min(top, len(lines) - body))
+            for i, (text, level) in enumerate(lines[top: top + body]):
+                put(2 + i, 1, text, attrs[level])
+            put(h - 1, 1, "↑↓ scroll  r refresh  any other key: back", curses.A_DIM)
+            stdscr.refresh()
+            key = stdscr.getch()
+            if key in (curses.KEY_UP, ord("k")):
+                top -= 1
+            elif key in (curses.KEY_DOWN, ord("j")):
+                top += 1
+            elif key == ord("r"):
+                lines = None
+            elif key != curses.KEY_RESIZE:
+                return
+
     def draw() -> None:
         stdscr.erase()
         h, w = stdscr.getmaxyx()
@@ -244,7 +278,7 @@ def _config_app(stdscr, cfg: Dict[str, Any]) -> bool:
             if len(names) > ncols * rows:
                 put(h - 2, 1, f"… and {len(names) - ncols * rows} more", curses.A_DIM)
         dirty = cfg != state["saved"]
-        put(h - 1, 1, "↑↓ move  ⏎ edit  ←→ change  t test  s save  y save+sync  q quit", curses.A_DIM)
+        put(h - 1, 1, "↑↓ move  ⏎ edit  ←→ change  t test  u usage  s save  y save+sync  q quit", curses.A_DIM)
         if dirty:
             put(h - 1, w - 11, "● unsaved", col("yellow"))
         stdscr.refresh()
@@ -253,7 +287,7 @@ def _config_app(stdscr, cfg: Dict[str, Any]) -> bool:
         save_config(cfg)
         state["saved"], state["wrote"] = copy.deepcopy(cfg), True
         if not sync_now:
-            return say("✓ Saved. A running daemon picks it up on its next cycle.", "green")
+            return say("✓ Saved. A running daemon applies it within seconds.", "green")
         say("Saved. Syncing…")
         draw()
         try:
@@ -291,6 +325,8 @@ def _config_app(stdscr, cfg: Dict[str, Any]) -> bool:
                             state["catalog"] = None  # new server/key: reconnect for the preview
                     except ValueError as e:
                         say(f"✗ {e}", "red")
+        elif key == ord("u"):
+            usage_page()
         elif key == ord("t"):
             connect()
         elif key == ord("s"):

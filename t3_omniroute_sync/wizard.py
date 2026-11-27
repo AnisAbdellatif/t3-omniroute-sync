@@ -5,12 +5,14 @@ import argparse
 import os
 from typing import Dict, List, Tuple
 
-from .common import DAEMON_CONFIG, DEFAULT_PORT, DEFAULT_TOKEN_FILE, DISPLAY_NAME, EFFORT_ORDER, INSTANCE_ID, OmniRouteError, T3_SETTINGS_PATH, TAG_STYLES, UserAbort
+from .common import DAEMON_CONFIG, DEFAULT_PORT, DISPLAY_NAME, EFFORT_ORDER, INSTANCE_ID, OmniRouteError, T3_SETTINGS_PATH, TAG_STYLES, UserAbort
 from .ui import Item, ask, ask_secret, bold, checklist, confirm, dim, green, mask, red, step, yellow
 from .omniroute import fetch_models, normalize_url
 from .naming import build_entries, pretty_name, provider_label, provider_of, split_effort, tagged_name
 from .files import backup_file, build_instance, link_shared_assets, read_json, saved_connection, share_settings, write_claude_home, write_json_atomic
 from .config import load_config, matches_any, save_config, split_list
+from .doctor import endpoint_url, probe_endpoint, token_command
+from .service import service_state
 
 
 def cmd_link(home_path: str) -> int:
@@ -48,11 +50,13 @@ def cmd_status() -> int:
     print(f"  Providers: {', '.join(rules['providers']) or 'all'}")
     print(f"  Include:   {', '.join(rules['include']) or '-'}   Exclude: {', '.join(rules['exclude']) or '-'}   Pinned: {len(rules['pinned'])}")
     print(f"  Naming:    {naming['style']}, reasoning levels {'grouped' if naming['groupReasoning'] else 'separate'}")
-    port = cfg["daemon"]["port"]
-    print(f"Quota endpoint: http://127.0.0.1:{port}/quota, token in {DEFAULT_TOKEN_FILE}"
-          + ("" if os.path.exists(DEFAULT_TOKEN_FILE) else " (created on first `daemon` start)"))
-    print("  Edit the config with: python3 sync.py config")
-    print("  Add it once in T3 Code: Settings → Providers → Usage providers → Add HTTP source (URL + bearer token).")
+    running, desc = service_state()
+    print(f"Service: {desc}" + ("" if running else "  (start it: t3-omniroute-sync install-service --start)"))
+    ok, msg = probe_endpoint(cfg)
+    print(f"Quota endpoint: {endpoint_url(cfg)}  {msg}")
+    print(f"  Token: {token_command()}")
+    print("  Add it once in T3 Code: Settings → Providers → Usage providers → Add HTTP source (URL + token).")
+    print("  Edit the config: t3-omniroute-sync config · check everything: t3-omniroute-sync doctor")
     return 0
 
 
