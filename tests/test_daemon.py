@@ -28,7 +28,12 @@ def serve(handler):
     return srv, f"http://127.0.0.1:{srv.server_address[1]}"
 
 
-SEL = argparse.Namespace(providers="a", models=None, all=True, source_tag="none", no_group=False)
+def make_cfg(url, **models):
+    cfg = sync.copy.deepcopy(sync.CONFIG_DEFAULTS)
+    cfg["server"].update(url=url, key="k", quotaKey="k")
+    cfg["models"].update(dict({"providers": ["a"], "include": ["*"]}, **models))
+    cfg["naming"]["style"] = "none"
+    return cfg
 
 
 class ModelSync(unittest.TestCase):
@@ -50,19 +55,19 @@ class ModelSync(unittest.TestCase):
         return sync.read_json(self.path)
 
     def test_writes_only_on_change(self):
-        self.assertEqual(sync.sync_models(self.url, "k", SEL), ["+ a/m1", "+ a/m2"])
+        self.assertEqual(sync.sync_models(make_cfg(self.url)), ["+ a/m1", "+ a/m2"])
         got = self.load()
         self.assertEqual([e["slug"] for e in got["providerInstances"]["omniroute"]["config"]["customModels"]], ["a/m1", "a/m2"])
         self.assertEqual(got["other"], 1)  # untouched
         self.assertEqual(got["providerInstances"]["omniroute"]["environment"], [{"name": "X", "value": "y"}])
         mtime, backups = os.stat(self.path).st_mtime_ns, glob.glob(self.path + ".bak.*")
         self.assertEqual(len(backups), 1)
-        self.assertEqual(sync.sync_models(self.url, "k", SEL), [])
+        self.assertEqual(sync.sync_models(make_cfg(self.url)), [])
         self.assertEqual(os.stat(self.path).st_mtime_ns, mtime)
         self.assertEqual(glob.glob(self.path + ".bak.*"), backups)
 
     def test_dry_run_writes_nothing(self):
-        self.assertEqual(sync.sync_models(self.url, "k", SEL, dry_run=True), ["+ a/m1", "+ a/m2"])
+        self.assertEqual(sync.sync_models(make_cfg(self.url), dry_run=True), ["+ a/m1", "+ a/m2"])
         self.assertEqual(self.load(), self.settings)
 
     def test_symlink_survives(self):
@@ -70,7 +75,7 @@ class ModelSync(unittest.TestCase):
         real = os.path.join(real_dir, "settings.json")
         os.rename(self.path, real)
         os.symlink(real, self.path)
-        sync.sync_models(self.url, "k", SEL)
+        sync.sync_models(make_cfg(self.url))
         self.assertTrue(os.path.islink(self.path))
         self.assertEqual(len(self.load()["providerInstances"]["omniroute"]["config"]["customModels"]), 2)
         self.assertEqual(os.listdir(real_dir), ["settings.json"])  # no temp/backup files in the symlink target's dir
@@ -79,20 +84,70 @@ class ModelSync(unittest.TestCase):
         self.srv.shutdown()
         self.srv.server_close()
         with self.assertRaises(sync.OmniRouteError):
-            sync.sync_models(self.url, "k", SEL)
+            sync.sync_models(make_cfg(self.url))
         self.assertEqual(self.load(), self.settings)
 
     def test_custom_models_5xx_keeps_list(self):  # a partial catalog must not drop hand-added models
         FakeOmniRoute.routes["/api/provider-models"] = (500, {})
         with self.assertRaises(sync.OmniRouteError):
-            sync.sync_models(self.url, "k", SEL)
+            sync.sync_models(make_cfg(self.url))
         self.assertEqual(self.load(), self.settings)
 
     def test_empty_selection_keeps_list(self):
-        sel = argparse.Namespace(**dict(vars(SEL), all=False, models="nomatch"))
         with self.assertRaises(sync.OmniRouteError):
-            sync.sync_models(self.url, "k", sel)
+            sync.sync_models(make_cfg(self.url, include=["nomatch*"]))
         self.assertEqual(self.load(), self.settings)
+
+
+class Rules(unittest.TestCase):
+    IDS = ["a/claude-x", "a/claude-x-preview", "a/gpt-5", "b/claude-y", "b/gemini-4"]
+
+    def sel(self, **rules):
+        return sync.select_models(self.IDS, dict({"providers": [], "include": [], "exclude": [], "pinned": []}, **rules))
+
+    def test_include_exclude_providers_pinned(self):
+        self.assertEqual(self.sel(include=["*claude*"]), ["a/claude-x", "a/claude-x-preview", "b/claude-y"])
+        self.assertEqual(self.sel(include=["*CLAUDE*"], exclude=["*-preview*"], providers=["a"]), ["a/claude-x"])
+        self.assertEqual(self.sel(include=["a/*"], pinned=["b/gemini-4"]), ["a/claude-x", "a/claude-x-preview", "a/gpt-5", "b/gemini-4"])
+        self.assertEqual(self.sel(include=["claude"]), [])  # whole-id match, not substring
+
+
+class Config(unittest.TestCase):
+    def setUp(self):
+        self.path = os.path.join(tempfile.mkdtemp(), "daemon.json")
+        mock.patch.object(sync, "DAEMON_CONFIG", self.path).start()
+        mock.patch.object(sync, "saved_connection", return_value=("http://saved:1", "savedkey")).start()
+        self.addCleanup(mock.patch.stopall)
+        self.args = argparse.Namespace(url=None, key=None, providers=None, models=None, all=False,
+                                       source_tag=None, no_group=False)
+
+    def write(self, text):
+        with open(self.path, "w") as f:
+            f.write(text)
+
+    def test_defaults_and_fallbacks(self):
+        cfg = sync.daemon_config(self.args)
+        self.assertEqual(cfg["models"]["include"], ["*claude*"])
+        self.assertEqual((cfg["server"]["url"], cfg["server"]["key"], cfg["server"]["quotaKey"]),
+                         ("http://saved:1", "savedkey", "savedkey"))
+
+    def test_flags_override_in_memory_only(self):
+        self.write(json.dumps({"models": {"include": ["a/*"]}, "server": {"quotaKey": "qk"}}))
+        self.args.models, self.args.key = "b/*", "flagkey"
+        cfg = sync.daemon_config(self.args)
+        self.assertEqual((cfg["models"]["include"], cfg["server"]["key"], cfg["server"]["quotaKey"]), (["b/*"], "flagkey", "qk"))
+        self.assertEqual(sync.read_json(self.path), {"models": {"include": ["a/*"]}, "server": {"quotaKey": "qk"}})
+
+    def test_reload_keeps_previous_on_broken_file(self):
+        self.write(json.dumps({"models": {"include": ["a/*"]}}))
+        current = {"cfg": sync.daemon_config(self.args)}
+        good = current["cfg"]
+        for broken in ('{"models": ', '{"models": {"include": "a/*"}}', '{"naming": {"style": "fancy"}}'):
+            self.write(broken)
+            self.assertIs(sync.reload_config(self.args, current), good)
+        self.write(json.dumps({"models": {"include": ["b/*"]}}))
+        self.assertEqual(sync.reload_config(self.args, current)["models"]["include"], ["b/*"])
+        self.assertEqual(current["cfg"]["models"]["include"], ["b/*"])
 
 
 class QuotaMapping(unittest.TestCase):

@@ -76,7 +76,7 @@ OmniRoute lists reasoning variants as separate models (`-low`, `-medium`, `-high
 | `-y`, `--yes` | No questions; use flags and defaults |
 | `--url`, `--key` | Address and key. The key can also come from `OMNIROUTE_API_KEY`. |
 | `--providers a,b` | Only these provider ids, e.g. `antigravity,claude` |
-| `--models REGEX` | Only model ids matching this regex (default: Claude models) |
+| `--models 'a/claude-*,*-pro'` | Only model ids matching these wildcards (default: `*claude*`) |
 | `--all` | Every model of the chosen providers |
 | `--home-path DIR` | Claude config folder (default `~/claude_omniroute`) |
 | `--no-link` | Don't link the folder to `~/.claude` or share its settings |
@@ -95,16 +95,37 @@ OMNIROUTE_API_KEY=sk-… python3 sync.py -y --url 192.168.1.20 \
 ## Daemon
 `daemon` runs in the background and does two things:
 
-1. **Keeps the model list fresh.** Every `--interval-models` seconds (default 600) it re-reads `/v1/models` and rewrites `customModels` in T3's settings **only if the result differs** (backup only when it writes). If OmniRoute is unreachable or errors, the current list is kept: it never writes an empty or partial list. T3 picks up the change without a restart (it watches `settings.json`).
-2. **Shows OmniRoute quota in T3 Code** (Usage → Limits, thread details). It serves `GET http://127.0.0.1:20130/quota` in T3's HTTP quota source format, from a cache refreshed every `--interval-quota` seconds (default 60) from OmniRoute's `/api/usage/quota`. One account per OmniRoute connection; connections with unknown quota are left out. Data older than 10 minutes gets HTTP 503.
+1. **Keeps the model list fresh.** Every `daemon.intervalModels` seconds (default 600) it re-reads `/v1/models` and rewrites `customModels` in T3's settings **only if the result differs** (backup only when it writes). If OmniRoute is unreachable or errors, the current list is kept: it never writes an empty or partial list. T3 picks up the change without a restart (it watches `settings.json`).
+2. **Shows OmniRoute quota in T3 Code** (Usage → Limits, thread details). It serves `GET http://127.0.0.1:20130/quota` in T3's HTTP quota source format, from a cache refreshed every `daemon.intervalQuota` seconds (default 60) from OmniRoute's `/api/usage/quota`. One account per OmniRoute connection; connections with unknown quota are left out. Data older than 10 minutes gets HTTP 503.
 
-**Selection.** The wizard saves your selection to `~/.config/t3-omniroute-sync/daemon.json` (mode `600`). A selection made by rule (`-y`, `--models`, `--all`) **adds new matching models automatically**. A hand-picked list from the checklist stays fixed; re-run the wizard to change it. Selection flags passed to `daemon` (`--providers`, `--models`, `--all`, `--source-tag`, `--no-group`) override and update the saved selection.
+**Config file.** The daemon reads `~/.config/t3-omniroute-sync/daemon.json` (mode `600`) at **every cycle**, so edits apply without a restart (send `SIGHUP` to apply them now). It never writes the file: the wizard creates it, and flags given to `daemon` apply to that run only. If the file is broken (say, half-saved), the daemon logs why and keeps the last good config. Port and bind address need a restart.
 
-**Key.** `/api/usage/*` needs an OmniRoute key with **manage** scope (a plain chat key gets 401/403; the daemon then logs why and keeps syncing models). A key passed with `--key` or `OMNIROUTE_API_KEY` is saved in `daemon.json` so a service can use it. It is never written to T3's settings, logs or responses.
+```json
+{
+  "server":   {"url": "http://192.168.1.20:20128", "key": "", "quotaKey": ""},
+  "homePath": "~/claude_omniroute",
+  "models":   {"providers": ["antigravity"], "include": ["*claude*"], "exclude": ["*-preview*"], "pinned": []},
+  "naming":   {"style": "prefix", "groupReasoning": true},
+  "daemon":   {"intervalModels": 600, "intervalQuota": 60, "port": 20130, "bind": "127.0.0.1"}
+}
+```
+| Key | Meaning |
+| --- | --- |
+| `server.url` | OmniRoute address. Empty: the one saved in T3's settings. |
+| `server.key` | OmniRoute key. Empty: the key in the Claude folder, or `OMNIROUTE_API_KEY`. |
+| `server.quotaKey` | Key for quota (needs **manage** scope). Empty: same as `key`. |
+| `models.providers` | Only these provider ids. Empty: all. |
+| `models.include` / `exclude` | Wildcards over the full model id (`*` = anything, `?` = one character), case-insensitive: `antigravity/claude-*`, `*-preview*`. New models that match are **added automatically**. |
+| `models.pinned` | Exact model ids, always included. Models you tick by hand in the wizard go here, so they stay fixed. |
+| `naming.style` | `prefix`, `short-prefix`, `suffix`, `short-suffix` or `none` |
+| `naming.groupReasoning` | Fold reasoning levels into one model |
+| `daemon.*` | Re-sync and quota intervals (seconds), quota endpoint port and address |
+
+**Keys.** `/api/usage/*` needs an OmniRoute key with **manage** scope (a plain chat key gets 401/403; the daemon then logs why and keeps syncing models). Put it in `server.quotaKey`. Keys are never written to T3's settings, logs or responses.
 
 ```sh
-OMNIROUTE_API_KEY=<manage-scope key> python3 sync.py daemon --once --dry-run   # what would change + the quota JSON
-OMNIROUTE_API_KEY=<manage-scope key> python3 sync.py daemon                     # run in the foreground
+python3 sync.py daemon --once --dry-run   # what would change + the quota JSON
+python3 sync.py daemon                    # run in the foreground
 ```
 On first start it creates a random bearer token in `~/.config/t3-omniroute-sync/quota-token` (mode `600`) and prints the URL and token. Add them **once** in T3 Code: *Settings → Providers → Usage providers → Add HTTP source*. The daemon can't do this for you.
 
@@ -115,13 +136,17 @@ python3 sync.py install-service      # macOS: ~/Library/LaunchAgents/…plist (R
                                      # Linux: ~/.config/systemd/user/t3-omniroute-sync.service
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.github.anisabdellatif.t3-omniroute-sync.plist
 systemctl --user daemon-reload && systemctl --user enable --now t3-omniroute-sync   # Linux
+launchctl kill HUP gui/$(id -u)/com.github.anisabdellatif.t3-omniroute-sync          # apply config edits now
 ```
+The service runs plain `daemon`; everything else comes from the config file.
+
+Flags for `daemon` (this run only; they override the config):
 
 | Option | Meaning |
 | --- | --- |
-| `--interval-models S` | Seconds between model re-syncs (default 600) |
-| `--interval-quota S` | Seconds between quota refreshes (default 60) |
-| `--port N`, `--bind ADDR` | Quota endpoint (default `127.0.0.1:20130`) |
+| `--interval-models S`, `--interval-quota S` | Intervals |
+| `--port N`, `--bind ADDR` | Quota endpoint |
+| `--url`, `--key`, `--providers`, `--models`, `--all`, `--source-tag`, `--no-group` | Server and rules |
 | `--token-file PATH` | Bearer token file (default `~/.config/t3-omniroute-sync/quota-token`) |
 | `--once` | Sync models once, print the quota JSON, exit (add `--dry-run` to write nothing) |
 

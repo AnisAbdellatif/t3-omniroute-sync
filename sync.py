@@ -17,7 +17,9 @@ Only the Python 3.8+ standard library is used — nothing to install.
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime
+import fnmatch
 import getpass
 import glob
 import hmac
@@ -634,13 +636,16 @@ def cmd_status() -> int:
         slug = m.get("slug") if isinstance(m, dict) else m
         name = m.get("name", slug) if isinstance(m, dict) else m
         print(f"    • {name}  [{slug}]")
-    cfg = load_daemon_config()
-    print(f"Daemon config: {DAEMON_CONFIG}" + ("" if cfg else " (none yet — run the wizard or `daemon` once)"))
-    if cfg:
-        print(f"  Selection: providers={cfg.get('providers') or '(Claude-serving)'} models={cfg.get('models') or '(Claude models)'}"
-              f" all={bool(cfg.get('all'))} tag={cfg.get('source_tag') or 'prefix'}")
-        print(f"  OmniRoute key for daemon: {'saved in config' if cfg.get('key') else 'from the Claude folder / OMNIROUTE_API_KEY'}")
-    print(f"Quota endpoint: http://127.0.0.1:{DEFAULT_QUOTA_PORT}/quota (default port), token in {DEFAULT_TOKEN_FILE}"
+    cfg = load_config()
+    srv, rules, naming = cfg["server"], cfg["models"], cfg["naming"]
+    print(f"Daemon config: {DAEMON_CONFIG}" + ("" if os.path.exists(DAEMON_CONFIG) else " (not created yet; defaults shown)"))
+    print(f"  Server:    {srv['url'] or '(from T3 settings)'}  key: {'in config' if srv['key'] else 'from Claude folder / OMNIROUTE_API_KEY'}"
+          f"  quota key: {'in config' if srv['quotaKey'] else 'same as key'}")
+    print(f"  Providers: {', '.join(rules['providers']) or 'all'}")
+    print(f"  Include:   {', '.join(rules['include']) or '-'}   Exclude: {', '.join(rules['exclude']) or '-'}   Pinned: {len(rules['pinned'])}")
+    print(f"  Naming:    {naming['style']}, reasoning levels {'grouped' if naming['groupReasoning'] else 'separate'}")
+    port = cfg["daemon"]["port"]
+    print(f"Quota endpoint: http://127.0.0.1:{port}/quota, token in {DEFAULT_TOKEN_FILE}"
           + ("" if os.path.exists(DEFAULT_TOKEN_FILE) else " (created on first `daemon` start)"))
     print("  Add it once in T3 Code: Settings → Providers → Usage providers → Add HTTP source (URL + bearer token).")
     return 0
@@ -688,10 +693,7 @@ def pick_models(ids: List[str], args: argparse.Namespace) -> List[str]:
         by_provider.setdefault(provider_of(mid), []).append(mid)
 
     is_claude = lambda m: "claude" in m.lower()
-    try:
-        pattern = re.compile(args.models, re.I) if args.models else None
-    except re.error as e:
-        raise OmniRouteError(f"--models isn't a valid regex: {e}")
+    patterns = split_list(args.models)
     wanted_providers = {p.strip() for p in args.providers.split(",")} if args.providers else None
 
     # --- providers ---
@@ -712,7 +714,7 @@ def pick_models(ids: List[str], args: argparse.Namespace) -> List[str]:
 
     # --- models ---
     if args.yes or args.models or args.all:
-        picked = [m for m in candidates if args.all or (pattern.search(m) if pattern else is_claude(m))]
+        picked = [m for m in candidates if args.all or (matches_any(m, patterns) if patterns else is_claude(m))]
         return picked
     step(4, 5, "Choose models")
     items: List[Item] = []
@@ -749,6 +751,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
         print("  Open T3 Code at least once, then run this again.")
         return 1
 
+    cfg = load_config()
     step(1, 5, "Where is your OmniRoute?")
     url, key, ids = pick_connection(args)
     catalog = set(ids)
@@ -792,15 +795,16 @@ def cmd_setup(args: argparse.Namespace) -> int:
     backup = backup_file(T3_SETTINGS_PATH)
     instances[INSTANCE_ID] = build_instance(existing, url, args.home_path, entries)
     write_json_atomic(T3_SETTINGS_PATH, settings)
-    # Remember the selection for `daemon`. A rule (flags/defaults) picks up new matching
-    # models; a hand-picked list is saved as an exact-match regex, so it stays fixed.
+    # Remember the rules for `daemon`. Rules from flags/defaults pick up new matching models;
+    # a hand-picked list is pinned, so it stays exactly as chosen.
     hand_picked = not (args.yes or args.models or args.all)
-    save_daemon_config({
-        "url": url, "home_path": args.home_path, "all": args.all,
-        "source_tag": args.source_tag, "no_group": args.no_group,
-        "providers": ",".join(sorted({provider_of(m) for m in picked})) if hand_picked else args.providers,
-        "models": "^(?:%s)$" % "|".join(map(re.escape, picked)) if hand_picked else args.models,
-    })
+    cfg["server"]["url"] = url
+    cfg["homePath"] = args.home_path
+    cfg["naming"] = {"style": args.source_tag, "groupReasoning": not args.no_group}
+    cfg["models"] = ({"providers": [], "include": [], "exclude": [], "pinned": sorted(picked)} if hand_picked else
+                     {"providers": split_list(args.providers), "exclude": [], "pinned": [],
+                      "include": ["*"] if args.all else split_list(args.models) or ["*claude*"]})
+    save_config(cfg)
 
     print(green("\n  ✓ All done!"))
     print(f"  • Claude folder ready : {os.path.expanduser(args.home_path)}")
@@ -810,6 +814,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
     if shared:
         print(f"  • Settings shared     : {', '.join(shared)} (from ~/.claude/settings.json)")
     print(f"  • T3 provider         : '{DISPLAY_NAME}' with {len(entries)} models" + (" (updated)" if existing else " (created)"))
+    print(f"  • Rules for `daemon`  : {DAEMON_CONFIG}")
     if backup:
         print(dim(f"  • Backup of old T3 settings: {backup}"))
     print(bold("\n  Next: open T3 Code's model menu and pick an Omniroute model.") + dim(" (Restart T3 Code if it doesn't show up.)"))
@@ -822,29 +827,109 @@ def cmd_setup(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- #
 
 log = logging.getLogger("t3-omniroute-sync")
-SELECTION_KEYS = ("providers", "models", "all", "source_tag", "no_group")
+CONFIG_DEFAULTS: Dict[str, Any] = {
+    "server": {"url": "", "key": "", "quotaKey": ""},  # empty: T3 settings / Claude folder / OMNIROUTE_API_KEY
+    "homePath": DEFAULT_HOME_PATH,
+    "models": {"providers": [], "include": ["*claude*"], "exclude": [], "pinned": []},
+    "naming": {"style": "prefix", "groupReasoning": True},
+    "daemon": {"intervalModels": 600, "intervalQuota": 60, "port": DEFAULT_QUOTA_PORT, "bind": "127.0.0.1"},
+}
 
 
-def load_daemon_config() -> Dict[str, Any]:
-    return read_json(DAEMON_CONFIG)
+def split_list(raw: Optional[str]) -> List[str]:
+    return [x.strip() for x in raw.split(",") if x.strip()] if raw else []
 
 
-def save_daemon_config(updates: Dict[str, Any]) -> Dict[str, Any]:
-    cfg = load_daemon_config()
-    cfg.update(updates)
-    os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
-    write_json_atomic(DAEMON_CONFIG, cfg, mode=0o600)  # may hold the OmniRoute key
+def matches_any(model_id: str, patterns: List[str]) -> bool:
+    """Shell-style wildcards over the whole id, case-insensitive: 'antigravity/claude-*', '*-preview*'."""
+    return any(fnmatch.fnmatchcase(model_id.lower(), p.lower()) for p in patterns)
+
+
+def select_models(ids: List[str], rules: Dict[str, Any]) -> List[str]:
+    """Pinned ids always; others if their provider is listed (or none are) and they match
+    include but not exclude."""
+    providers, pinned = set(rules["providers"]), set(rules["pinned"])
+    return [m for m in ids if m in pinned or ((not providers or provider_of(m) in providers)
+            and matches_any(m, rules["include"]) and not matches_any(m, rules["exclude"]))]
+
+
+def load_config() -> Dict[str, Any]:
+    """The config file over the defaults. Raises OmniRouteError if it's malformed."""
+    raw = read_json(DAEMON_CONFIG)
+    cfg = copy.deepcopy(CONFIG_DEFAULTS)
+    for section, value in raw.items():
+        if isinstance(cfg.get(section), dict):
+            if not isinstance(value, dict):
+                raise OmniRouteError(f"{DAEMON_CONFIG}: '{section}' must be an object.")
+            cfg[section].update(value)
+        else:
+            cfg[section] = value
+    bad = [f"models.{k}" for k, v in cfg["models"].items() if not (isinstance(v, list) and all(isinstance(x, str) for x in v))]
+    bad += [f"daemon.{k}" for k, v in cfg["daemon"].items() if k != "bind" and not (isinstance(v, (int, float)) and v > 0)]
+    if bad:
+        raise OmniRouteError(f"{DAEMON_CONFIG}: {', '.join(bad)} has the wrong type (lists of strings / positive numbers).")
+    if cfg["naming"]["style"] not in TAG_STYLES:
+        raise OmniRouteError(f"{DAEMON_CONFIG}: naming.style must be one of {', '.join(TAG_STYLES)}.")
     return cfg
 
 
-def sync_models(url: str, key: str, sel: argparse.Namespace, dry_run: bool = False) -> List[str]:
+def save_config(cfg: Dict[str, Any]) -> None:
+    os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
+    write_json_atomic(DAEMON_CONFIG, cfg, mode=0o600)  # may hold OmniRoute keys
+
+
+def daemon_config(args: argparse.Namespace) -> Dict[str, Any]:
+    """The config with command-line flags applied (in memory only) and the server/key resolved."""
+    cfg = load_config()
+    srv, rules = cfg["server"], cfg["models"]
+    srv["url"] = args.url or srv["url"]
+    srv["key"] = args.key or srv["key"]
+    if args.providers:
+        rules["providers"] = split_list(args.providers)
+    if args.models or args.all:
+        rules["include"] = ["*"] if args.all else split_list(args.models)
+    if args.source_tag:
+        cfg["naming"]["style"] = args.source_tag
+    if args.no_group:
+        cfg["naming"]["groupReasoning"] = False
+    saved_url, saved_key = saved_connection(cfg["homePath"])
+    srv["url"] = normalize_url(srv["url"] or saved_url or f"http://localhost:{DEFAULT_PORT}")
+    srv["key"] = srv["key"] or saved_key
+    srv["quotaKey"] = srv["quotaKey"] or srv["key"]
+    if not srv["key"]:
+        raise OmniRouteError(f"No OmniRoute key: set server.key in {DAEMON_CONFIG}, run the wizard, or export OMNIROUTE_API_KEY.")
+    return cfg
+
+
+_reload_lock = threading.Lock()
+
+
+def reload_config(args: argparse.Namespace, current: Dict[str, Any]) -> Dict[str, Any]:
+    """Re-read the config each cycle; if it's broken (e.g. half-saved) keep the previous one.
+    Both loops call this, so it logs each change once."""
+    with _reload_lock:
+        try:
+            cfg = daemon_config(args)
+        except OmniRouteError as e:
+            if str(e) != current.get("error"):
+                log.warning("config: %s (keeping the previous config)", e)
+            current["error"] = str(e)
+            return current["cfg"]
+        current["error"] = None
+        if cfg != current["cfg"]:
+            log.info("config: reloaded")
+            current["cfg"] = cfg
+        return cfg
+
+
+def sync_models(cfg: Dict[str, Any], dry_run: bool = False) -> List[str]:
     """Re-sync customModels from the live catalog. Returns the change lines ([] = nothing to do).
-    Raises OmniRouteError (and writes nothing) if OmniRoute fails or the selection is empty."""
-    ids = fetch_models(url, key)
-    picked = pick_models(ids, argparse.Namespace(**vars(sel), yes=True))
+    Raises OmniRouteError (and writes nothing) if OmniRoute fails or the rules match nothing."""
+    ids = fetch_models(cfg["server"]["url"], cfg["server"]["key"])
+    picked = select_models(ids, cfg["models"])
     if not picked:
-        raise OmniRouteError("The saved selection matches 0 models; keeping the current list.")
-    entries = build_entries(picked, set(ids), sel.source_tag or "prefix", group=not sel.no_group)
+        raise OmniRouteError("The rules match 0 models; keeping the current list.")
+    entries = build_entries(picked, set(ids), cfg["naming"]["style"], group=cfg["naming"]["groupReasoning"])
 
     settings = read_json(T3_SETTINGS_PATH)  # re-read right before writing: T3 rewrites this file too
     inst = settings.get("providerInstances", {}).get(INSTANCE_ID)
@@ -964,43 +1049,24 @@ def refresh_quota(cache: SimpleNamespace, url: str, key: str) -> None:
         cache.error = err
 
 
-def _every(interval: float, fn, stop: threading.Event) -> None:
+def _every(interval_of, fn, stop: threading.Event, wake: threading.Event) -> None:
     while not stop.is_set():
         try:
             fn()
         except Exception as e:  # keep looping; the next cycle may succeed
             log.warning("%s", e)
-        stop.wait(interval)
-
-
-def daemon_connection(args: argparse.Namespace) -> Tuple[str, str, argparse.Namespace]:
-    """Merge flags over the saved daemon config, save the result, return (url, key, selection)."""
-    cfg = load_daemon_config()
-    home_path = cfg.get("home_path") or args.home_path
-    saved_url, saved_key = saved_connection(home_path)
-    updates = {k: getattr(args, k) for k in SELECTION_KEYS if getattr(args, k) not in (None, False)}
-    if args.url:
-        updates["url"] = args.url
-    if args.key and args.key != cfg.get("key"):
-        updates["key"] = args.key  # so a launchd/systemd service finds it; the file is mode 600
-    if updates and not args.dry_run:
-        cfg = save_daemon_config(updates)
-    else:
-        cfg = dict(cfg, **updates)
-    url = normalize_url(cfg.get("url") or saved_url or f"http://localhost:{DEFAULT_PORT}")
-    key = cfg.get("key") or saved_key
-    if not key:
-        raise OmniRouteError("No OmniRoute key: run the wizard, or export OMNIROUTE_API_KEY.")
-    return url, key, argparse.Namespace(**{k: cfg.get(k) for k in SELECTION_KEYS})
+        wake.wait(interval_of())  # SIGHUP sets `wake` to run the next cycle now
+        wake.clear()
 
 
 def cmd_daemon(args: argparse.Namespace) -> int:
+    """Reads the config every cycle and never writes it: the wizard/TUI own it (flags apply in memory only)."""
     logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    url, key, sel = daemon_connection(args)
+    current = {"cfg": daemon_config(args)}  # a broken config at startup is fatal; later it's kept
 
     def models_cycle() -> None:
         try:
-            changes = sync_models(url, key, sel, args.dry_run)
+            changes = sync_models(reload_config(args, current), args.dry_run)
         except OmniRouteError as e:
             log.warning("models: %s (keeping the current list)", e)
             return
@@ -1012,27 +1078,43 @@ def cmd_daemon(args: argparse.Namespace) -> int:
 
     if args.once:
         models_cycle()
+        srv = current["cfg"]["server"]
         try:
-            print(json.dumps(map_quota(fetch_quota(url, key)), indent=2))
+            print(json.dumps(map_quota(fetch_quota(srv["url"], srv["quotaKey"])), indent=2))
         except OmniRouteError as e:
             log.warning("quota: %s", e)
         return 0
 
+    def quota_cycle() -> None:
+        srv = reload_config(args, current)["server"]
+        refresh_quota(cache, srv["url"], srv["quotaKey"])
+
+    dcfg = current["cfg"]["daemon"]  # port/bind need a restart; intervals and rules are re-read
+    bind, port = args.bind or dcfg["bind"], args.port or int(dcfg["port"])
     token, created = load_or_create_token(args.token_file)
     cache = SimpleNamespace(data=None, at=0.0, error="")
-    server = ThreadingHTTPServer((args.bind, args.port), make_quota_handler(cache, token))
-    endpoint = f"http://{args.bind}:{server.server_address[1]}/quota"
+    server = ThreadingHTTPServer((bind, port), make_quota_handler(cache, token))
+    endpoint = f"http://{bind}:{server.server_address[1]}/quota"
     log.info("quota endpoint: %s (token file %s)", endpoint, args.token_file)
     if created:  # the token goes to a terminal only, never into a service log
         shown = token if sys.stdout.isatty() else f"(see {args.token_file})"
         print(f"\nAdd this in T3 Code → Settings → Providers → Usage providers → Add HTTP source:\n"
               f"  URL:   {endpoint}\n  Token: {shown}\n", flush=True)
-    stop = threading.Event()
+    stop, wakes = threading.Event(), [threading.Event(), threading.Event()]
+
+    def on_stop(*_: Any) -> None:
+        stop.set()
+        for w in wakes:
+            w.set()
+
     for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, lambda *_: stop.set())
+        signal.signal(sig, on_stop)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, lambda *_: [w.set() for w in wakes])
+    interval = lambda flag, key: (lambda: flag or current["cfg"]["daemon"][key])
     threads = [threading.Thread(target=server.serve_forever, daemon=True),
-               threading.Thread(target=_every, args=(args.interval_models, models_cycle, stop), daemon=True),
-               threading.Thread(target=_every, args=(args.interval_quota, lambda: refresh_quota(cache, url, key), stop), daemon=True)]
+               threading.Thread(target=_every, args=(interval(args.interval_models, "intervalModels"), models_cycle, stop, wakes[0]), daemon=True),
+               threading.Thread(target=_every, args=(interval(args.interval_quota, "intervalQuota"), quota_cycle, stop, wakes[1]), daemon=True)]
     for t in threads:
         t.start()
     while not stop.wait(1):
@@ -1048,8 +1130,7 @@ SERVICE_LABEL = "com.github.anisabdellatif.t3-omniroute-sync"
 
 def cmd_install_service(args: argparse.Namespace) -> int:
     """Write a launchd agent (macOS) or systemd user unit (Linux). Does not load it."""
-    argv = [sys.executable, os.path.abspath(__file__), "daemon", "--port", str(args.port), "--bind", args.bind,
-            "--interval-models", str(args.interval_models), "--interval-quota", str(args.interval_quota)]
+    argv = [sys.executable, os.path.abspath(__file__), "daemon"]  # everything else comes from the config
     if sys.platform == "darwin":
         path = os.path.expanduser(f"~/Library/LaunchAgents/{SERVICE_LABEL}.plist")
         logf = os.path.expanduser("~/Library/Logs/t3-omniroute-sync.log")
@@ -1070,6 +1151,7 @@ def cmd_install_service(args: argparse.Namespace) -> int:
 </plist>
 """
         start = f"launchctl bootstrap gui/$(id -u) {path}"
+        reload_cmd = f"launchctl kill HUP gui/$(id -u)/{SERVICE_LABEL}"
     else:
         path = os.path.expanduser("~/.config/systemd/user/t3-omniroute-sync.service")
         body = f"""[Unit]
@@ -1085,6 +1167,7 @@ RestartSec=10
 WantedBy=default.target
 """
         start = "systemctl --user daemon-reload && systemctl --user enable --now t3-omniroute-sync"
+        reload_cmd = "systemctl --user kill -s HUP t3-omniroute-sync"
     if args.dry_run:
         print(f"# would write {path}\n{body}")
         return 0
@@ -1092,15 +1175,17 @@ WantedBy=default.target
     with open(path, "w", encoding="utf-8") as f:
         f.write(body)
     print(green(f"  ✓ Wrote {path}"))
-    print("  The service reads the key from the daemon config, so run once first:")
-    print("    OMNIROUTE_API_KEY=<manage-scope key> python3 sync.py daemon --once")
-    print(f"  Then start it:\n    {start}")
+    print(f"  The service reads everything from {DAEMON_CONFIG} (run the wizard first).")
+    print("  For quota, put a manage-scope OmniRoute key in server.quotaKey there.")
+    print(f"  Start it:\n    {start}")
+    print(f"  Config edits apply on the next cycle; to apply now:\n    {reload_cmd}")
     return 0
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(
-        description="Set up OmniRoute as a provider in T3 Code. Run with no options for the guided wizard.",
+        description="Set up OmniRoute as a provider in T3 Code. Run with no options for the guided wizard. "
+                    f"The daemon reads its rules from {DAEMON_CONFIG}; flags given to it apply to that run only.",
         epilog="Commands: 'daemon' keeps the model list fresh and serves OmniRoute quota to T3 Code; "
                "'install-service' writes a launchd/systemd unit for it (not started).")
     p.add_argument("command", nargs="?", choices=["daemon", "install-service"], help="Run without a command for the wizard")
@@ -1108,7 +1193,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--key", help="OmniRoute API key (or set OMNIROUTE_API_KEY)")
     p.add_argument("--home-path", default=DEFAULT_HOME_PATH, help=f"Claude config folder (default {DEFAULT_HOME_PATH})")
     p.add_argument("--providers", help="Comma-separated provider ids to include, e.g. antigravity,claude")
-    p.add_argument("--models", help="Regex of model ids to include (default: Claude models)")
+    p.add_argument("--models", help="Comma-separated wildcards of model ids to include, e.g. 'antigravity/claude-*' (default: *claude*)")
     p.add_argument("--all", action="store_true", help="Include every model of the chosen providers")
     p.add_argument("--source-tag", choices=TAG_STYLES, default=None, help="How to label the provider in model names (default: prefix; the wizard asks)")
     p.add_argument("--no-group", action="store_true", help="Don't fold reasoning levels into one model")
@@ -1119,10 +1204,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     p.add_argument("--status", action="store_true", help="Show the current T3 Omniroute setup and exit")
     d = p.add_argument_group("daemon / install-service")
-    d.add_argument("--interval-models", type=float, default=600, help="Seconds between model re-syncs (default 600)")
-    d.add_argument("--interval-quota", type=float, default=60, help="Seconds between quota refreshes (default 60)")
-    d.add_argument("--port", type=int, default=DEFAULT_QUOTA_PORT, help=f"Quota endpoint port (default {DEFAULT_QUOTA_PORT})")
-    d.add_argument("--bind", default="127.0.0.1", help="Quota endpoint address (default 127.0.0.1)")
+    d.add_argument("--interval-models", type=float, help="Seconds between model re-syncs (config default 600)")
+    d.add_argument("--interval-quota", type=float, help="Seconds between quota refreshes (config default 60)")
+    d.add_argument("--port", type=int, help=f"Quota endpoint port (config default {DEFAULT_QUOTA_PORT})")
+    d.add_argument("--bind", help="Quota endpoint address (config default 127.0.0.1)")
     d.add_argument("--token-file", default=DEFAULT_TOKEN_FILE, help=f"Bearer token for the quota endpoint (default {DEFAULT_TOKEN_FILE})")
     d.add_argument("--once", action="store_true", help="daemon: sync models once, print the quota JSON, exit")
     args = p.parse_args(argv)
